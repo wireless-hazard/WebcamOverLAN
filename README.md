@@ -49,3 +49,14 @@ gst-launch-1.0 -v v4l2src ! videoscale ! "video/x-raw, width=240, height=240" ! 
 ```
 gst-launch-1.0 -v udpsrc port=5000 ! "application/x-rtp, media=(string)video, clock-rate=(int)90000, encoding-name=(string)H264, payload=(int)96" ! rtph264depay ! h264parse ! decodebin ! videoconvert ! autovideosink sync=false
 ```
+### Using ffmpeg/rpicam-vid with the OV5647 unicam
+
+**Send**
+```
+rpicam-vid -t 0 --nopreview --width 640 --height 480 --framerate 30 --codec h264 --inline --flush --listen -o tcp://0.0.0.0:5000
+```
+
+**Receive**
+```
+ffplay -fflags nobuffer -flags low_delay -framedrop -probesize 32 -analyzeduration 0 tcp://192.168.92.110:5000
+```
