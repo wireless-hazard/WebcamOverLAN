@@ -18,6 +18,8 @@ Call the executable, passing as the command line argument the IP which will rece
 ffplay -fflags nobuffer -flags low_delay -framedrop -probesize 32 -analyzeduration 0 tcp://192.168.92.110:5000
 ```
 
+See [PLAYER.md](PLAYER.md) for an explanation of how it works.
+
 ### Dependencies (Ubuntu/Debian)
 ```
 sudo apt install build-essential pkg-config libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libsdl2-dev
