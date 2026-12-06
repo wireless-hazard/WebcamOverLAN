@@ -12,6 +12,33 @@ Call the executable, passing as the command line argument the IP which will rece
 ./a.out 127.0.0.1
 ```
 
+## Low-latency TCP player
+`player.cpp` is a C++ equivalent of:
+```
+ffplay -fflags nobuffer -flags low_delay -framedrop -probesize 32 -analyzeduration 0 tcp://192.168.92.110:5000
+```
+
+### Dependencies (Ubuntu/Debian)
+```
+sudo apt install build-essential pkg-config libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libsdl2-dev
+```
+
+### Building
+```
+g++ -std=c++17 player.cpp -o player `pkg-config --cflags --libs libavformat libavcodec libswscale libavutil sdl2` -pthread
+```
+
+### Run
+Pass the stream URL as the command line argument (defaults to `tcp://192.168.92.110:5000`). Press `q` or `Esc` to quit.
+```
+./player tcp://192.168.92.110:5000
+```
+
+The player connects to the sender, so the sender must be listening. It must also send keyframes often (e.g. `-g 30`): with `nobuffer`, the picture only appears at the next keyframe after connecting. For example:
+```
+ffmpeg -f v4l2 -i /dev/video0 -c:v libx264 -preset ultrafast -tune zerolatency -g 30 -f mpegts "tcp://0.0.0.0:5000?listen=1"
+```
+
 ## Sending and receiving over the network using UDP
 The temporary pipeline using gst-launch to send and receive data over the network are:
 
