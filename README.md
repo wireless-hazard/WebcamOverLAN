@@ -1,8 +1,16 @@
 # WebcamOverLAN
-Simple application to stream the webcam over the Local Network using GStreamer on Linux
+Simple applications to stream a camera over the Local Network on Linux
+
+| File | What it is |
+|---|---|
+| `main.cpp` | Webcam sender over UDP using GStreamer (build and run steps below) |
+| `sender.cpp` | Low-latency Raspberry Pi camera sender over TCP, see [Raspberry Pi camera sender](#raspberry-pi-camera-sender) and [SENDER.md](SENDER.md) |
+| `player.cpp` | Low-latency player for the TCP stream, see [Low-latency TCP player](#low-latency-tcp-player) and [PLAYER.md](PLAYER.md) |
+
+For the lowest latency, run `sender.cpp` on the Raspberry Pi and `player.cpp` on the receiving computer.
 
 ## Building
-To build the application, run: 
+To build the GStreamer application (`main.cpp`), run: 
 ```
 g++ main.cpp -o a.out `pkg-config --cflags --libs gstreamer-1.0`
 ```
@@ -36,10 +44,50 @@ Pass the stream URL as the command line argument (defaults to `tcp://192.168.92.
 ./player tcp://192.168.92.110:5000
 ```
 
-The player connects to the sender, so the sender must be listening. It must also send keyframes often (e.g. `-g 30`): with `nobuffer`, the picture only appears at the next keyframe after connecting. For example:
+The player connects to the sender, so the sender must be listening. It must also send keyframes often (e.g. `-g 30`): with `nobuffer`, the picture only appears at the next keyframe after connecting. Use the [Raspberry Pi camera sender](#raspberry-pi-camera-sender) below, or on a PC with a USB webcam:
 ```
 ffmpeg -f v4l2 -i /dev/video0 -c:v libx264 -preset ultrafast -tune zerolatency -g 30 -f mpegts "tcp://0.0.0.0:5000?listen=1"
 ```
+
+## Raspberry Pi camera sender
+`sender.cpp` is a C++ equivalent of:
+```
+rpicam-vid -t 0 --nopreview --width 640 --height 480 --framerate 30 --codec h264 --inline --flush --listen -o tcp://0.0.0.0:5000
+```
+It captures 640x480 at 30 fps from the Pi camera (e.g. the OV5647) with libcamera, encodes it to H.264 with the Pi's hardware encoder, and serves it over TCP on port 5000. It is meant for a Raspberry Pi Zero 2 W running Raspberry Pi OS Bookworm.
+
+See [SENDER.md](SENDER.md) for an explanation of how it works.
+
+It differs from the `rpicam-vid` command in two ways:
+- It sends a keyframe every second, so the player shows a picture quickly.
+- When the client disconnects, it keeps running and waits for the next client instead of exiting.
+
+### Dependencies (on the Raspberry Pi)
+```
+sudo apt update
+sudo apt install g++ pkg-config libcamera-dev
+```
+
+### Building (on the Raspberry Pi)
+```
+g++ -std=c++17 -O2 sender.cpp -o sender `pkg-config --cflags --libs libcamera`
+```
+
+### Run
+On the Raspberry Pi:
+```
+./sender
+```
+Then on the receiving computer, connect to the Pi's IP address with the player (or the `ffplay` command):
+```
+./player tcp://192.168.92.110:5000
+```
+Stop the sender with `Ctrl+C`.
+
+If it fails to start:
+- `No camera found`: check the ribbon cable. `rpicam-hello --list-cameras` should list the camera.
+- `Camera is busy`: another program (e.g. `rpicam-vid`) is using the camera. Stop it first.
+- `Cannot open encoder /dev/video11`: your user must be in the `video` group (`sudo usermod -aG video $USER`, then log in again).
 
 ## Sending and receiving over the network using UDP
 The temporary pipeline using gst-launch to send and receive data over the network are:
@@ -79,6 +127,7 @@ gst-launch-1.0 -v v4l2src ! videoscale ! "video/x-raw, width=240, height=240" ! 
 gst-launch-1.0 -v udpsrc port=5000 ! "application/x-rtp, media=(string)video, clock-rate=(int)90000, encoding-name=(string)H264, payload=(int)96" ! rtph264depay ! h264parse ! decodebin ! videoconvert ! autovideosink sync=false
 ```
 ### Using ffmpeg/rpicam-vid with the OV5647 unicam
+These are the commands that [`sender.cpp`](#raspberry-pi-camera-sender) and [`player.cpp`](#low-latency-tcp-player) replace. The two pairs can be mixed, e.g. `sender.cpp` with `ffplay`.
 
 **Send**
 ```

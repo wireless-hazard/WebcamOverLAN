@@ -19,11 +19,11 @@ Build and run instructions are in the [README](README.md#low-latency-tcp-player)
 
 ## The big picture
 
-The camera side (`rpicam-vid`, or the `ffmpeg` sender from the README) listens on a TCP port. The player connects to it, decodes the video and shows each new frame as soon as it is ready.
+The camera side listens on a TCP port. That is usually [`sender.cpp`](SENDER.md) on a Raspberry Pi, but `rpicam-vid` or the `ffmpeg` sender from the README work too. The player connects to it, decodes the video and shows each new frame as soon as it is ready.
 
 ```mermaid
 flowchart LR
-    subgraph Sender["Sender (e.g. Raspberry Pi)"]
+    subgraph Sender["sender.cpp (Raspberry Pi)"]
         CAM[Camera] --> ENC[H.264 encoder]
         ENC --> LISTEN["TCP server<br/>listening on :5000"]
     end
@@ -165,7 +165,7 @@ flowchart TD
 
 A few details:
 
-- **Pixel format.** SDL displays YUV 4:2:0 images (`SDL_PIXELFORMAT_IYUV`). Most H.264 camera streams, including `rpicam-vid`, already decode to that format, so frames are uploaded without conversion. Anything else, such as YUV 4:4:4, goes through libswscale first.
+- **Pixel format.** SDL displays YUV 4:2:0 images (`SDL_PIXELFORMAT_IYUV`). Most H.264 camera streams, including those from `sender.cpp` and `rpicam-vid`, already decode to that format, so frames are uploaded without conversion. Anything else, such as YUV 4:4:4, goes through libswscale first.
 - **Aspect ratio.** `SDL_RenderSetLogicalSize` keeps the video's aspect ratio when the window is resized. It adds black bars where needed.
 - **Renderer.** The player asks SDL for a GPU-accelerated renderer. If there isn't one, it falls back to a software renderer.
 
@@ -206,7 +206,7 @@ A steadily growing "dropped" count means the display cannot keep up with the str
 
 ## What the sender needs to do
 
-1. **Listen for the connection.** The player is a TCP *client*. The sender must be the server, for example with `--listen` in `rpicam-vid` or `?listen=1` in `ffmpeg`.
+1. **Listen for the connection.** The player is a TCP *client*. The sender must be the server. `sender.cpp` always is. With other senders, use `--listen` in `rpicam-vid` or `?listen=1` in `ffmpeg`.
 2. **Send keyframes regularly.** This is the main trade-off of the low-latency flags. With `nobuffer`, the packets read during stream detection are thrown away, and the first keyframe usually goes with them. The decoder cannot show anything until the *next* keyframe:
 
 ```mermaid
@@ -221,7 +221,7 @@ gantt
     Frames decode and display :done, 30, 60
 ```
 
-The time until the picture appears equals the keyframe interval. The `ffmpeg` sender in the README uses `-g 30`, a keyframe every second at 30 fps. Without it, libx264 sends one only every 250 frames, which means about 8 seconds of black window. With `rpicam-vid`, the `--intra` option sets the keyframe interval. `--inline` makes it send the stream headers (SPS/PPS) with every keyframe, which the decoder needs when it joins mid-stream.
+The time until the picture appears equals the keyframe interval. `sender.cpp` sends a keyframe every 30 frames (1 second) and repeats the stream headers with each one, so it needs no extra setup. The `ffmpeg` sender in the README uses `-g 30`, a keyframe every second at 30 fps. Without it, libx264 sends one only every 250 frames, which means about 8 seconds of black window. With `rpicam-vid`, the `--intra` option sets the keyframe interval. `--inline` makes it send the stream headers (SPS/PPS) with every keyframe, which the decoder needs when it joins mid-stream.
 
 ## Limitations
 
