@@ -16,7 +16,7 @@ It uses three pieces of the Pi's software and hardware:
 | **Hardware H.264 encoder** (`/dev/video11`) | Compressing frames to H.264 on the Pi's GPU instead of the CPU, through the Linux V4L2 API |
 | **A UDP socket** | Sending the compressed video to the player |
 
-It is a single source file. [`sender/Makefile`](sender/Makefile) builds it into the `sender` binary with `make`, on the Raspberry Pi. Build and run instructions are in the [README](README.md#raspberry-pi-camera-sender).
+It is a single source file. [`sender/Makefile`](sender/Makefile) builds it into the `sender` binary with `make`, on the Raspberry Pi. Build and run instructions are in the [README](README.md#sender-sender).
 
 ## The big picture
 

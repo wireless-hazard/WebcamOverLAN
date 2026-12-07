@@ -15,7 +15,7 @@ It is built on the same libraries as ffplay:
 | **libswscale** (FFmpeg) | Converting frames to the pixel format SDL displays, when needed |
 | **SDL2** | The window, keyboard input and drawing the frames on screen |
 
-Build and run instructions are in the [README](README.md#low-latency-player).
+Build and run instructions are in the [README](README.md#player-player).
 
 ## The big picture
 
