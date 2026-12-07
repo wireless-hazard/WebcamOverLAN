@@ -2,13 +2,16 @@
  * Shows the player's overlay on its own, without a video stream.
  *
  * Opens a 640x480 window, the size of the video sent by sender.cpp, and draws
- * the same overlay as main.cpp over a checkerboard. The checkerboard stands in
+ * the chosen overlay elements over a checkerboard. The checkerboard stands in
  * for the video, so you can see the overlay is drawn on top of it and where it
  * sits in the picture. Resize the window to see the overlay scale with the
  * video.
  *
  * Build: make tests      (from the player/ folder)
- * Run:   ./test/overlay_test
+ * Run:   ./test/overlay_test [LIST]
+ *        LIST is a comma-separated list of overlay elements, the same names
+ *        as the player's --overlay=LIST: dot, datetime.
+ *        Default: dot,datetime (everything).
  * Keys:  q / Esc to quit.
  */
 
@@ -16,6 +19,8 @@
 #include <SDL2/SDL.h>
 
 #include <cstdio>
+#include <string>
+#include <vector>
 
 #include "../overlay.hpp"
 
@@ -37,13 +42,25 @@ static void draw_background(SDL_Renderer *renderer)
     }
 }
 
-int main()
+int main(int argc, char *argv[])
 {
+    const std::string list = argc > 1 ? argv[1] : "dot,datetime";
+    std::vector<OverlayKind> kinds;
+    std::string bad;
+    if (argc > 2 || !parse_overlay_list(list, kinds, bad)) {
+        if (argc <= 2)
+            std::fprintf(stderr, "Unknown overlay '%s'.\n", bad.c_str());
+        std::fprintf(stderr, "Usage: %s [LIST]   LIST: comma-separated list of %s\n", argv[0],
+                     kOverlayKindNames);
+        return 1;
+    }
+
     if (SDL_Init(SDL_INIT_VIDEO) != 0) {
         std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
         return 1;
     }
-    SDL_Window *window = SDL_CreateWindow("Overlay test (640x480)", SDL_WINDOWPOS_UNDEFINED,
+    const std::string title = "Overlay test (640x480): " + list;
+    SDL_Window *window = SDL_CreateWindow(title.c_str(), SDL_WINDOWPOS_UNDEFINED,
                                           SDL_WINDOWPOS_UNDEFINED, kWidth, kHeight,
                                           SDL_WINDOW_RESIZABLE);
     SDL_Renderer *renderer = window ? SDL_CreateRenderer(window, -1, 0) : nullptr;
@@ -55,9 +72,10 @@ int main()
     /* Like the player: draw in video pixels, scaled to the window with black bars. */
     SDL_RenderSetLogicalSize(renderer, kWidth, kHeight);
 
-    /* The same overlay as main.cpp. */
+    /* The same elements the player shows with --overlay=LIST. */
     Overlay overlay;
-    overlay.add_dot(0.5f, 0.5f, 6, SDL_Color{ 255, 0, 0, 255 });
+    for (OverlayKind kind : kinds)
+        overlay.add(kind);
 
     auto present = [&]() {
         SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
@@ -68,17 +86,28 @@ int main()
     };
     present();
 
-    /* Nothing moves, so only redraw when the window needs it. */
+    /* The player redraws with every video frame. Here there is no video, so
+     * redraw 4 times a second to keep the clock running (a new second shows
+     * within 250 ms), and whenever the window needs it. */
+    constexpr Uint32 kRedrawMs = 250;
+    Uint32 next_redraw = SDL_GetTicks() + kRedrawMs;
     bool quit = false;
-    SDL_Event ev;
-    while (!quit && SDL_WaitEvent(&ev)) {
-        if (ev.type == SDL_QUIT)
-            quit = true;
-        else if (ev.type == SDL_KEYDOWN &&
-                 (ev.key.keysym.sym == SDLK_ESCAPE || ev.key.keysym.sym == SDLK_q))
-            quit = true;
-        else if (ev.type == SDL_WINDOWEVENT)
+    while (!quit) {
+        SDL_Event ev;
+        int wait_ms = (int)(next_redraw - SDL_GetTicks());
+        if (SDL_WaitEventTimeout(&ev, wait_ms > 0 ? wait_ms : 0)) {
+            if (ev.type == SDL_QUIT)
+                quit = true;
+            else if (ev.type == SDL_KEYDOWN &&
+                     (ev.key.keysym.sym == SDLK_ESCAPE || ev.key.keysym.sym == SDLK_q))
+                quit = true;
+            else if (ev.type == SDL_WINDOWEVENT)
+                present();
+        }
+        if (!quit && (int)(SDL_GetTicks() - next_redraw) >= 0) {
             present();
+            next_redraw = SDL_GetTicks() + kRedrawMs;
+        }
     }
 
     SDL_DestroyRenderer(renderer);

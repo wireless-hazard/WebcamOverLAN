@@ -28,7 +28,7 @@ ffplay -fflags nobuffer -flags low_delay -framedrop -probesize 32 -analyzedurati
 
 See [PLAYER.md](PLAYER.md) for an explanation of how it works.
 
-Its code is split into `main.cpp` (window and display loop), `decoder.cpp`/`decoder.hpp` (network and decoding), `overlay.cpp`/`overlay.hpp` (graphics drawn on top of the video, for now a red dot in the middle, off unless `--overlay` is given) and `noise.cpp`/`noise.hpp` (random noise on the video, off unless `--noise` is given, see below).
+Its code is split into `main.cpp` (window and display loop), `decoder.cpp`/`decoder.hpp` (network and decoding), `overlay.cpp`/`overlay.hpp` (graphics drawn on top of the video: a red dot in the middle and/or a security-camera style date and time, off unless `--overlay` is given) and `noise.cpp`/`noise.hpp` (random noise on the video, off unless `--noise` is given, see below).
 
 ### Dependencies (Ubuntu/Debian)
 ```
@@ -45,7 +45,7 @@ This builds the `player` binary inside the `player/` folder. `make clean` remove
 To see the overlay and the noise on their own, without a stream, build the test programs in `player/test/`:
 ```
 make tests
-./test/overlay_test   # the overlay (red dot) over a checkerboard, at 640x480
+./test/overlay_test   # the overlay (red dot and date/time) over a checkerboard, at 640x480
 ./test/noise_test     # the noise on a grey picture at 640x480, 30 fps (Up/Down: strength)
 ```
 
@@ -59,9 +59,13 @@ To add random noise to the video, use `--noise` (strength 20) or `--noise=STRENG
 ```
 ./player --noise=40 tcp://192.168.92.110:5000
 ```
-The overlay (a red dot in the middle) is hidden by default. Use `--overlay` to show it (`--no-overlay` hides it explicitly):
+The overlay is hidden by default. Choose what to draw with `--overlay=LIST`, a comma-separated list of:
+- `dot`: a red dot in the middle (also what `--overlay` alone shows)
+- `datetime`: the current date and time in the top-left corner, like a security camera
+
+`--no-overlay` hides it explicitly.
 ```
-./player --overlay tcp://192.168.92.110:5000
+./player --overlay=dot,datetime tcp://192.168.92.110:5000
 ```
 `./player --help` lists all options.
 

@@ -76,7 +76,10 @@ classDiagram
     main_cpp --> Overlay : draws
     main_cpp --> NoiseFilter : applies
     class Overlay {
+        +set_enabled(enabled)
+        +add(kind)
         +add_dot(x, y, radius, color)
+        +add_datetime(corner, scale, color)
         +clear()
         +draw(renderer, video_w, video_h)
     }
@@ -243,42 +246,77 @@ flowchart LR
 
 | | Overlay (`overlay.cpp`) | Noise (`noise.cpp`) |
 |---|---|---|
-| **What it does** | Draws graphics on top of the video. For now, a red dot in the middle. | Shifts each pixel's brightness by a random amount, like camera grain |
+| **What it does** | Draws graphics on top of the video: a red dot in the middle and/or the date and time in the corner | Shifts each pixel's brightness by a random amount, like camera grain |
 | **Where it works** | On the SDL renderer, after the video texture is drawn | On the frame's pixel data, before it is uploaded to the texture |
 | **Changes the video pixels?** | No. It is drawn over them. | Yes |
-| **Default** | Off. Turn it on with `--overlay` | Off. Turn it on with `--noise` |
-| **Set up in** | `main.cpp`, "Effects" section (what to draw), command line (`--overlay` / `--no-overlay`) | Command line (`--noise[=STRENGTH]`), and the Up / Down keys while playing |
+| **Default** | Off. Turn it on with `--overlay[=LIST]` | Off. Turn it on with `--noise` |
+| **Set up in** | Command line (`--overlay[=LIST]` / `--no-overlay`), which `main.cpp` passes to `Overlay::add()` | Command line (`--noise[=STRENGTH]`), and the Up / Down keys while playing |
 
 ### Overlay
 
-The overlay is **off** by default. It can be switched on or off from the command line:
+The overlay is made of **elements**, chosen by name:
+
+| Name | Element |
+|---|---|
+| `dot` | A red dot in the middle of the video |
+| `datetime` | The current date and time in the top-left corner, white on a see-through dark box, like a security camera: `2026-12-07 15:44:47` |
+
+The overlay is **off** by default. Choose elements with `--overlay`:
 
 ```
-./player tcp://192.168.92.110:5000                  # overlay off (default)
-./player --overlay tcp://192.168.92.110:5000        # overlay on
-./player --no-overlay tcp://192.168.92.110:5000     # overlay off, stated explicitly
+./player tcp://192.168.92.110:5000                            # no overlay (default)
+./player --overlay tcp://192.168.92.110:5000                  # dot only
+./player --overlay=datetime tcp://192.168.92.110:5000         # date and time only
+./player --overlay=dot,datetime tcp://192.168.92.110:5000     # both
+./player --no-overlay tcp://192.168.92.110:5000               # no overlay, stated explicitly
 ```
 
-If both `--overlay` and `--no-overlay` are given, the last one wins.
+`--overlay` without a list means `dot`. If several overlay options are given, the last one wins. An unknown name is rejected with the list of valid names.
+
+The names are handled in `overlay.hpp` / `overlay.cpp`, so the player and `overlay_test` accept exactly the same lists:
+
+- `OverlayKind` lists the ready-made elements, and `parse_overlay_list()` turns `"dot,datetime"` into them. `kOverlayKindNames` holds the names for help messages.
+- `Overlay::add(kind)` adds an element with its standard look and position. It calls the general methods: `add_dot(x, y, radius, color)` and `add_datetime(corner, scale, color)`.
 
 `main.cpp` sets up the overlay before the display loop:
 
 ```cpp
 Overlay overlay;
-overlay.add_dot(0.5f, 0.5f, 6, SDL_Color{ 255, 0, 0, 255 });
-overlay.set_enabled(opts.overlay);
+for (OverlayKind kind : opts.overlays)
+    overlay.add(kind);
+overlay.set_enabled(!opts.overlays.empty());
 ```
 
-`set_enabled(false)` makes `draw()` return without drawing anything. The dot is kept, so the overlay could be switched back on while playing, for example from a key, without setting it up again.
+`set_enabled(false)` makes `draw()` return without drawing anything. The elements are kept, so the overlay could be switched back on while playing, for example from a key, without setting it up again.
+
+Common to all elements:
+
+- **Sizes** are in video pixels. The renderer's logical size is the video size, so the overlay grows and shrinks with the window, like the video does.
+- **Colour** includes alpha. Elements are drawn with alpha blending, so `a` below 255 makes them see-through.
+- The overlay is redrawn every time the window is redrawn: on every new frame, and when the window is resized or uncovered.
+- `draw()` saves and restores the renderer's draw colour, because `SDL_RenderClear()` uses it to paint the black bars.
+
+#### The dot
 
 - **Position** is a fraction of the video size: `(0.5, 0.5)` is the middle, `(0, 0)` the top-left corner. The dot stays in the same place in the picture whatever the video size.
-- **Radius** is in video pixels. The renderer's logical size is the video size, so the dot grows and shrinks with the window, like the video does.
-- **Colour** includes alpha. Overlay elements are drawn with alpha blending, so `a` below 255 gives a see-through dot.
-- The overlay is redrawn every time the window is redrawn: on every new frame, and when the window is resized or uncovered.
+- SDL2 has no circle primitive, so `fill_circle()` draws a filled circle as one horizontal line per row.
 
-SDL2 has no circle primitive, so `fill_circle()` draws a filled circle as one horizontal line per row. `draw()` saves and restores the renderer's draw colour, because `SDL_RenderClear()` uses it to paint the black bars.
+#### The date and time
 
-New kinds of graphics (lines, rectangles, text) can be added the same way as dots: an `add_...()` method that stores the element, and code in `draw()` that draws it.
+```mermaid
+flowchart LR
+    A["std::time + localtime_r<br/>(this computer's clock)"] --> B["strftime<br/>'%Y-%m-%d %H:%M:%S'"]
+    B --> C["Dark box,<br/>alpha 128"]
+    C --> D["Each character:<br/>5x7 font pixels drawn<br/>as filled squares"]
+```
+
+- **The time is the receiving computer's**, read each time the overlay is drawn. It is not when the Pi captured the frame: the raw H.264 stream carries no wall-clock time. Both computers' clocks should be set correctly (for example with NTP) if the timestamp matters.
+- **It updates with the video.** The player redraws on every new frame, so the clock ticks while the stream plays. If the stream stops, the picture and the clock stop together, which shows the video is frozen.
+- **Built-in font.** SDL2 cannot draw text by itself. Instead of adding a font library and a font file, `overlay.cpp` contains a tiny 5x7 pixel font with only the characters a date and time need: digits, `-`, `:`, `/` and space. Each font pixel is drawn as a filled square, all in one `SDL_RenderFillRects()` call.
+- **Size.** The `scale` argument of `add_datetime()` is the size of one font pixel in video pixels. `add(OverlayKind::DateTime)` passes 0, which picks it from the video height: 2 at 480 lines, so the text is 14 video pixels tall. The box sits `4 x scale` pixels from the corner.
+- **Corner.** `add_datetime()` can place the box in any corner (`Overlay::Corner`). The ready-made element uses the top-left one.
+
+New kinds of graphics (lines, rectangles, other text) can be added the same way: an `add_...()` method that stores the element and code in `draw()` that draws it. To make one selectable by name, add it to `OverlayKind`, `kind_from_name()`, `kOverlayKindNames` and `Overlay::add()`.
 
 ### Noise
 
@@ -319,18 +357,19 @@ The `test/` folder has one small program per effect. They need no sender, and sh
 
 ```
 make tests
-./test/overlay_test
+./test/overlay_test                 # all elements: dot and datetime
+./test/overlay_test datetime        # only the chosen elements, same names as --overlay=LIST
 ./test/noise_test
 ```
 
 | Program | What it shows |
 |---|---|
-| `test/overlay_test` | The same overlay as `main.cpp` (the red dot), drawn over a grey checkerboard that stands in for the video. Resize the window to see the overlay scale with the picture. |
+| `test/overlay_test [LIST]` | The overlay elements in `LIST` (default: all of them), drawn over a grey checkerboard that stands in for the video. `LIST` uses the same names as the player's `--overlay=LIST`. There is no video to trigger redraws, so it redraws 4 times a second to keep the clock running. Resize the window to see the overlay scale with the picture. |
 | `test/noise_test` | A flat mid-grey picture at 30 fps with `NoiseFilter` applied to every frame, enabled at the player's default strength (20). Its Up / Down keys work the same way as in the player. With nothing else in the picture, you see exactly the noise the player would add. **Up** / **Down** change the strength in steps of 5. The window title shows the current value. |
 
 Both quit with `q` or `Esc`. They use the player's own `Overlay` and `NoiseFilter` classes, so what they show is what the player draws. `noise_test` also goes through the same steps as the player: a YUV 4:2:0 `AVFrame`, then `apply()`, then an SDL YUV texture.
 
-The overlay settings are copied into `overlay_test.cpp`. If you change the overlay in `main.cpp`, change the test too.
+Both the player and `overlay_test` set up elements with `Overlay::add()`, so a change to an element's look in `overlay.cpp` shows in both.
 
 ## Shutting down
 

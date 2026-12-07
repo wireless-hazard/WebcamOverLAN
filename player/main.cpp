@@ -9,16 +9,18 @@
  * background thread. This file is the display side: an SDL2 window that shows
  * the newest decoded frame as soon as it is ready.
  * Each frame can get random noise (noise.cpp, off unless --noise is given)
- * before it is shown, and an overlay (overlay.cpp, a red dot in the middle,
- * off unless --overlay is given) is drawn on top of it.
+ * before it is shown, and an overlay (overlay.cpp: a red dot in the middle
+ * and/or the date and time, off unless --overlay is given) is drawn on top.
  * Only the video stream is played (a webcam stream has no audio).
  *
- * Usage: ./player [--noise[=STRENGTH]] [--overlay | --no-overlay] [url]
+ * Usage: ./player [--noise[=STRENGTH]] [--overlay[=LIST] | --no-overlay] [url]
  *   url                 default: tcp://192.168.92.110:5000
  *   --noise[=STRENGTH]  add random noise to the video; STRENGTH is the largest
  *                       brightness change, 0 to 255 (default 20)
- *   --overlay           show the overlay
- *   --no-overlay        hide the overlay (the default)
+ *   --overlay[=LIST]    show an overlay. LIST is a comma-separated list of
+ *                       dot (red dot in the middle) and datetime (date and
+ *                       time in the top-left corner). Without LIST: dot
+ *   --no-overlay        no overlay (the default)
  * Keys:  Up / Down to change the noise strength (with --noise),
  *        q / Esc to quit.
  */
@@ -37,6 +39,7 @@ extern "C" {
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #include "decoder.hpp"
 #include "noise.hpp"
@@ -51,21 +54,24 @@ struct Options {
     bool help = false;
     bool noise = false;
     int noise_strength = kDefaultNoiseStrength;
-    bool overlay = false;
+    std::vector<OverlayKind> overlays; /* empty: no overlay */
 };
 
 static void print_usage(const char *program)
 {
     std::fprintf(stderr,
-                 "Usage: %s [--noise[=STRENGTH]] [--overlay | --no-overlay] [url]\n"
+                 "Usage: %s [--noise[=STRENGTH]] [--overlay[=LIST] | --no-overlay] [url]\n"
                  "  url                 stream to play (default: %s)\n"
                  "  --noise[=STRENGTH]  add random noise to the video. STRENGTH is the largest\n"
                  "                      brightness change, 0 to 255 (default %d)\n"
-                 "  --overlay           show the overlay, a red dot in the middle\n"
-                 "  --no-overlay        hide the overlay (default)\n"
+                 "  --overlay[=LIST]    draw an overlay on the video. LIST is a comma-separated\n"
+                 "                      list of: %s (default: dot)\n"
+                 "                        dot       a red dot in the middle\n"
+                 "                        datetime  the date and time in the top-left corner\n"
+                 "  --no-overlay        no overlay (default)\n"
                  "  -h, --help          show this help\n"
                  "Keys: Up / Down change the noise strength (with --noise), q / Esc quit.\n",
-                 program, kDefaultUrl, kDefaultNoiseStrength);
+                 program, kDefaultUrl, kDefaultNoiseStrength, kOverlayKindNames);
 }
 
 /* Returns false if the arguments are invalid. */
@@ -79,9 +85,16 @@ static bool parse_args(int argc, char *argv[], Options &opts)
         } else if (std::strcmp(arg, "--noise") == 0) {
             opts.noise = true;
         } else if (std::strcmp(arg, "--overlay") == 0) {
-            opts.overlay = true; /* if both are given, the last one wins */
+            opts.overlays = { OverlayKind::Dot }; /* the last overlay option wins */
+        } else if (std::strncmp(arg, "--overlay=", 10) == 0) {
+            std::string bad;
+            if (!parse_overlay_list(arg + 10, opts.overlays, bad)) {
+                std::fprintf(stderr, "Unknown overlay '%s': choose from %s.\n", bad.c_str(),
+                             kOverlayKindNames);
+                return false;
+            }
         } else if (std::strcmp(arg, "--no-overlay") == 0) {
-            opts.overlay = false;
+            opts.overlays.clear();
         } else if (std::strncmp(arg, "--noise=", 8) == 0) {
             const char *value = arg + 8;
             char *end = nullptr;
@@ -152,11 +165,12 @@ int main(int argc, char *argv[])
     SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
 
     /* ---- Effects ---- */
-    /* Overlay drawn on top of the video: a red dot in the middle.
-     * Off unless --overlay is given. */
+    /* Overlay drawn on top of the video, with the elements chosen with
+     * --overlay. Off unless --overlay is given. */
     Overlay overlay;
-    overlay.add_dot(0.5f, 0.5f, 6, SDL_Color{ 255, 0, 0, 255 });
-    overlay.set_enabled(opts.overlay);
+    for (OverlayKind kind : opts.overlays)
+        overlay.add(kind);
+    overlay.set_enabled(!opts.overlays.empty());
 
     /* Random noise added to each frame's pixels: only with --noise. */
     NoiseFilter noise(opts.noise_strength);
