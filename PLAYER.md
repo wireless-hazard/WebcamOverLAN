@@ -3,29 +3,29 @@
 The player in the [`player/`](player/) folder is a small, low-latency video player for the webcam stream. It does the same job as this command:
 
 ```
-ffplay -fflags nobuffer -flags low_delay -framedrop -probesize 32 -analyzeduration 0 tcp://192.168.92.110:5000
+ffplay -fflags nobuffer -flags low_delay -framedrop -probesize 32 -analyzeduration 0 -f h264 udp://0.0.0.0:5000
 ```
 
 It is built on the same libraries as ffplay:
 
 | Library | Used for |
 |---|---|
-| **libavformat** (FFmpeg) | Opening the TCP connection and splitting the incoming bytes into video packets |
+| **libavformat** (FFmpeg) | Receiving the stream from the network (UDP) and splitting the incoming bytes into video packets |
 | **libavcodec** (FFmpeg) | Decoding H.264 packets into images (frames) |
 | **libswscale** (FFmpeg) | Converting frames to the pixel format SDL displays, when needed |
 | **SDL2** | The window, keyboard input and drawing the frames on screen |
 
-Build and run instructions are in the [README](README.md#low-latency-tcp-player).
+Build and run instructions are in the [README](README.md#low-latency-player).
 
 ## The big picture
 
-The camera side listens on a TCP port. That is usually [`sender.cpp`](SENDER.md) on a Raspberry Pi, but `rpicam-vid` or the `ffmpeg` sender from the README work too. The player connects to it, decodes the video and shows each new frame as soon as it is ready.
+The camera side sends the video as UDP datagrams to the receiving computer's IP address. That is usually [`sender.cpp`](SENDER.md) on a Raspberry Pi, but `rpicam-vid` or the `ffmpeg` sender from the README work too. The player listens on UDP port 5000, decodes the video and shows each new frame as soon as it is ready.
 
 ```mermaid
 flowchart LR
     subgraph Sender["sender.cpp (Raspberry Pi)"]
         CAM[Camera] --> ENC[H.264 encoder]
-        ENC --> LISTEN["TCP server<br/>listening on :5000"]
+        ENC --> SEND["UDP datagrams<br/>to receiver:5000"]
     end
 
     subgraph Player["player/"]
@@ -36,12 +36,12 @@ flowchart LR
         CONV --> SDL["SDL2<br/>draw in window"]
     end
 
-    LISTEN -- "H.264 over TCP" --> DEMUX
+    SEND -- "raw H.264 over UDP" --> DEMUX
 ```
 
 The program works in three stages:
 
-1. **Startup** (main thread): connect, detect the stream, open the decoder, create the window.
+1. **Startup** (main thread): listen on the UDP port, wait for the stream, open the decoder, create the window.
 2. **Decoding** (decoder thread): read and decode packets as fast as they arrive.
 3. **Display** (main thread): show the newest decoded frame and handle window and keyboard events.
 
@@ -50,7 +50,7 @@ The program works in three stages:
 | File | What it contains |
 |---|---|
 | [`player/main.cpp`](player/main.cpp) | The display side: command-line argument, SDL window, display loop, pixel-format conversion, shutdown |
-| [`player/decoder.hpp`](player/decoder.hpp), [`player/decoder.cpp`](player/decoder.cpp) | The `StreamDecoder` class: network connection, stream detection, the decoder thread and the latest-frame mailbox |
+| [`player/decoder.hpp`](player/decoder.hpp), [`player/decoder.cpp`](player/decoder.cpp) | The `StreamDecoder` class: network input, stream detection, the decoder thread and the latest-frame mailbox |
 | [`player/overlay.hpp`](player/overlay.hpp), [`player/overlay.cpp`](player/overlay.cpp) | The `Overlay` class: graphics drawn on top of the video ([below](#effects-overlay-and-noise)) |
 | [`player/noise.hpp`](player/noise.hpp), [`player/noise.cpp`](player/noise.cpp) | The `NoiseFilter` class: random noise added to the video frames, off by default ([below](#effects-overlay-and-noise)) |
 | [`player/test/overlay_test.cpp`](player/test/overlay_test.cpp), [`player/test/noise_test.cpp`](player/test/noise_test.cpp) | Programs that show each effect on its own, without a stream ([below](#trying-the-effects-without-a-stream)) |
@@ -92,7 +92,7 @@ classDiagram
 
 | Method | Called from | What it does |
 |---|---|---|
-| `open(url)` | main thread, at startup | Connects and opens the decoder (stage 1). Returns `false`, after printing why, if it fails. |
+| `open(url, format)` | main thread, at startup | Opens the URL and the decoder (stage 1). `format` forces the input format, like ffplay's `-f`. Returns `false`, after printing why, if it fails. |
 | `start(on_new_frame)` | main thread | Starts the decoder thread (stage 2). `on_new_frame` is called *on the decoder thread* when a new frame is ready. `main.cpp` passes a function that pushes an SDL wake-up event. |
 | `take_latest_frame(dst)` | main thread, in the display loop | Moves the newest frame into `dst`, or returns `false` if nothing new has arrived |
 | `stop()` | main thread, at shutdown | Stops the decoder thread, even if it is waiting for network data |
@@ -106,9 +106,9 @@ The `StreamDecoder` destructor calls `stop()` and frees the FFmpeg resources, so
 
 ```mermaid
 flowchart TD
-    A["main.cpp: parse URL<br/>(argv[1] or tcp://192.168.92.110:5000)"] --> B
+    A["main.cpp: parse URL<br/>(default udp://0.0.0.0:5000)"] --> B
     subgraph OPEN["StreamDecoder::open() in decoder.cpp"]
-        B["avformat_open_input<br/>fflags=nobuffer, probesize=32, analyzeduration=0"]
+        B["avformat_open_input<br/>fflags=nobuffer, probesize=32, analyzeduration=0<br/>format h264 for udp://"]
         B --> C["avformat_find_stream_info<br/>detect codec and stream layout"]
         C --> D["av_find_best_stream<br/>pick the video stream"]
         D --> E["avcodec_open2<br/>flags=low_delay, threads=auto"]
@@ -117,7 +117,7 @@ flowchart TD
     F --> G["decoder.start(): start decoder thread"]
     G --> H["main.cpp: enter display loop"]
 
-    B -. "connection refused" .-> X[Print error and exit]
+    B -. "port in use / connection refused" .-> X[Print error and exit]
     C -. "no stream info" .-> X
     D -. "no video stream" .-> X
     E -. "no decoder" .-> X
@@ -134,7 +134,10 @@ Each ffplay command-line option becomes an FFmpeg option set in the code:
 | `-analyzeduration 0` | `avformat_open_input` options in `StreamDecoder::open()` | Does not spend time analysing the stream before playing it |
 | `-flags low_delay` | `avcodec_open2` options in `StreamDecoder::open()` | Tells the decoder to output each frame as soon as possible instead of holding frames back |
 | `-framedrop` | The latest-frame mailbox ([below](#the-latest-frame-mailbox-framedrop)) | Skips frames that the screen cannot keep up with, so delay never builds up |
-| `tcp://…:5000` | The first command-line argument, read in `main()` | The player connects to this address as a TCP client |
+| `-f h264` | `open()`'s `format` argument, passed by `main()` for `udp://` URLs | Skips format detection: the stream is known to be raw H.264. A UDP receiver usually joins in the middle of the stream, where 32 bytes of arbitrary data cannot be relied on to detect the format. |
+| `udp://0.0.0.0:5000` | The URL: the default, or the first command-line argument, read in `main()` | Listens on UDP port 5000 on every network interface. Other FFmpeg URLs work too, e.g. `tcp://HOST:PORT` connects to a TCP sender. |
+
+For `udp://` URLs, `open()` also sets FFmpeg's `overrun_nonfatal` option. libavformat collects incoming datagrams in a buffer on its own thread. If that buffer ever overflows, the oldest data is lost, like any lost UDP data, instead of the stream stopping with an error.
 
 The decoder also gets `threads=auto`, which is what ffplay uses. Decoders can split work across threads in two ways:
 
@@ -169,7 +172,7 @@ flowchart TD
     QUIT -- yes --> END([Thread exits])
 ```
 
-A corrupt packet does not stop the player. This happens, for example, when you connect partway through the stream. The player prints a warning and keeps going, and the picture appears at the next keyframe.
+A corrupt packet does not stop the player. This happens when the player joins partway through the stream, and whenever datagrams are lost on the network. The player prints a warning and keeps going, and the picture appears at the next keyframe.
 
 ## The latest-frame mailbox (`-framedrop`)
 
@@ -264,11 +267,11 @@ The overlay is made of **elements**, chosen by name:
 The overlay is **off** by default. Choose elements with `--overlay`:
 
 ```
-./player tcp://192.168.92.110:5000                            # no overlay (default)
-./player --overlay tcp://192.168.92.110:5000                  # dot only
-./player --overlay=datetime tcp://192.168.92.110:5000         # date and time only
-./player --overlay=dot,datetime tcp://192.168.92.110:5000     # both
-./player --no-overlay tcp://192.168.92.110:5000               # no overlay, stated explicitly
+./player                            # no overlay (default)
+./player --overlay                  # dot only
+./player --overlay=datetime         # date and time only
+./player --overlay=dot,datetime     # both
+./player --no-overlay               # no overlay, stated explicitly
 ```
 
 `--overlay` without a list means `dot`. If several overlay options are given, the last one wins. An unknown name is rejected with the list of valid names.
@@ -323,8 +326,8 @@ New kinds of graphics (lines, rectangles, other text) can be added the same way:
 The noise is **off** unless the player is started with `--noise`:
 
 ```
-./player --noise tcp://192.168.92.110:5000       # strength 20 (the default)
-./player --noise=40 tcp://192.168.92.110:5000    # strength 40
+./player --noise       # strength 20 (the default)
+./player --noise=40    # strength 40
 ```
 
 The strength is the largest brightness change: each pixel's brightness moves by a random amount from -strength to +strength (on a 0–255 scale). It must be from 0 to 255. Colour (the U and V planes) is not changed.
@@ -336,7 +339,7 @@ While the player runs with `--noise`, the user controls the strength:
 | **Up** | Strength + 5 (up to 255) |
 | **Down** | Strength - 5 (down to 0, which shows the video without noise) |
 
-The new strength is used from the next frame. It is shown in the window title, for example `tcp://192.168.92.110:5000  |  noise 25 (Up/Down to change)`, and printed in the terminal. Without `--noise`, Up and Down only print a reminder to start the player with `--noise`.
+The new strength is used from the next frame. It is shown in the window title, for example `udp://0.0.0.0:5000  |  noise 25 (Up/Down to change)`, and printed in the terminal. Without `--noise`, Up and Down only print a reminder to start the player with `--noise`.
 
 In `main.cpp`, `parse_args()` reads the options into an `Options` struct. The "Effects" section then sets up the filter from it:
 
@@ -398,7 +401,7 @@ sequenceDiagram
 
 SDL turns `Ctrl+C` (SIGINT) and SIGTERM into a quit event, so these also shut the player down cleanly.
 
-When the stream ends (for example, the sender stops), the decoder thread exits and the last frame stays on screen until you close the window. ffplay does the same by default.
+UDP has no "end of stream". If the sender stops, the last frame stays on screen and the player keeps listening. When the sender starts again, the video continues from its next keyframe, without restarting the player. (With a `tcp://` URL, the decoder thread instead ends when the connection closes, and the last frame stays on screen until you close the window, as with ffplay.)
 
 On exit the player prints a line like this:
 
@@ -410,25 +413,25 @@ A steadily growing "dropped" count means the display cannot keep up with the str
 
 ## What the sender needs to do
 
-1. **Listen for the connection.** The player is a TCP *client*. The sender must be the server. `sender.cpp` always is. With other senders, use `--listen` in `rpicam-vid` or `?listen=1` in `ffmpeg`.
-2. **Send keyframes regularly.** This is the main trade-off of the low-latency flags. With `nobuffer`, the packets read during stream detection are thrown away, and the first keyframe usually goes with them. The decoder cannot show anything until the *next* keyframe:
+1. **Send raw H.264 to the player's IP address**, on UDP port 5000. `sender.cpp` takes the address on its command line. With other senders, use `-o udp://<receiver-ip>:5000` in `rpicam-vid`, or `-f h264 "udp://<receiver-ip>:5000?pkt_size=1400"` in `ffmpeg`. Datagrams of about 1400 bytes fit in one network packet, so a lost packet loses only a small piece of a frame.
+2. **Send keyframes regularly, with the stream headers.** The player usually starts in the middle of the stream. It can only begin decoding at a keyframe that comes with the stream headers (SPS/PPS), and a lost datagram damages the picture until the next keyframe. With `nobuffer`, the packets read during stream detection are also thrown away:
 
 ```mermaid
 gantt
-    title What happens after connecting
+    title What happens after the player starts
     dateFormat X
     axisFormat %s
     section Stream
-    Keyframe (thrown away during detection) :crit, 0, 1
-    Frames that need the lost keyframe (cannot be decoded) :active, 1, 30
+    Frames before a keyframe, or read during detection (cannot be decoded) :crit, 0, 30
     Next keyframe :milestone, 30, 30
     Frames decode and display :done, 30, 60
 ```
 
-The time until the picture appears equals the keyframe interval. `sender.cpp` sends a keyframe every 30 frames (1 second) and repeats the stream headers with each one, so it needs no extra setup. The `ffmpeg` sender in the README uses `-g 30`, a keyframe every second at 30 fps. Without it, libx264 sends one only every 250 frames, which means about 8 seconds of black window. With `rpicam-vid`, the `--intra` option sets the keyframe interval. `--inline` makes it send the stream headers (SPS/PPS) with every keyframe, which the decoder needs when it joins mid-stream.
+The time until the picture appears, and until it recovers after a loss, depends on the keyframe interval. `sender.cpp` sends a keyframe every 30 frames (1 second) and repeats the stream headers with each one, so it needs no extra setup. The `ffmpeg` sender in the README uses `-g 30`, a keyframe every second at 30 fps. Without it, libx264 sends one only every 250 frames, which means about 8 seconds of black window. With `rpicam-vid`, the `--intra` option sets the keyframe interval. `--inline` makes it send the stream headers (SPS/PPS) with every keyframe, which the decoder needs when it joins mid-stream.
 
 ## Limitations
 
 - **Video only.** Audio streams are ignored.
 - **No timing.** Frames are shown when they arrive, not at their timestamps. If the network delivers frames in bursts, playback will be uneven rather than delayed. This is deliberate for a live camera.
-- **No automatic reconnect.** If the connection drops, restart the player.
+- **Lost datagrams damage the picture.** UDP does not resend lost data. On a weak Wi-Fi link, parts of the picture can be wrong until the next keyframe, at most 1 second with `sender.cpp`. In exchange, a loss never delays the video, as it would with TCP.
+- **One stream per port.** If two senders send to the same port, their datagrams mix and the picture breaks up.

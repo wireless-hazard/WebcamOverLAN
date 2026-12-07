@@ -31,7 +31,7 @@ int StreamDecoder::interrupt_cb(void *opaque)
     return static_cast<StreamDecoder *>(opaque)->quit_.load() ? 1 : 0;
 }
 
-bool StreamDecoder::open(const std::string &url)
+bool StreamDecoder::open(const std::string &url, const std::string &format)
 {
     /* ---- Open the input: -fflags nobuffer -probesize 32 -analyzeduration 0 ---- */
     fmt_ = avformat_alloc_context();
@@ -42,9 +42,26 @@ bool StreamDecoder::open(const std::string &url)
     av_dict_set(&fmt_opts, "fflags", "nobuffer", 0);
     av_dict_set(&fmt_opts, "probesize", "32", 0);
     av_dict_set(&fmt_opts, "analyzeduration", "0", 0);
+    if (url.rfind("udp://", 0) == 0) {
+        /* A burst bigger than FFmpeg's UDP receive buffer then loses data,
+         * like any UDP loss, instead of stopping the stream with an error. */
+        av_dict_set(&fmt_opts, "overrun_nonfatal", "1", 0);
+    }
 
-    std::fprintf(stderr, "Connecting to %s ...\n", url.c_str());
-    int ret = avformat_open_input(&fmt_, url.c_str(), nullptr, &fmt_opts);
+    /* -f FORMAT: skip format detection. */
+    const AVInputFormat *input_format = nullptr;
+    if (!format.empty()) {
+        input_format = av_find_input_format(format.c_str());
+        if (!input_format) {
+            std::fprintf(stderr, "Unknown input format '%s'.\n", format.c_str());
+            av_dict_free(&fmt_opts);
+            return false;
+        }
+    }
+
+    std::fprintf(stderr, "Opening %s ...\n", url.c_str());
+    int ret = avformat_open_input(&fmt_, url.c_str(),
+                                  const_cast<AVInputFormat *>(input_format), &fmt_opts);
     av_dict_free(&fmt_opts);
     if (ret < 0) {
         std::fprintf(stderr, "%s: %s\n", url.c_str(), av_err(ret).c_str());

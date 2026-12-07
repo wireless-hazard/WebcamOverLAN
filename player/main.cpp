@@ -3,7 +3,10 @@
  *
  * C++ equivalent of:
  *   ffplay -fflags nobuffer -flags low_delay -framedrop \
- *          -probesize 32 -analyzeduration 0 tcp://192.168.92.110:5000
+ *          -probesize 32 -analyzeduration 0 -f h264 udp://0.0.0.0:5000
+ *
+ * It listens for the raw H.264 stream that sender.cpp sends over UDP. Other
+ * FFmpeg URLs work too, e.g. tcp://host:port to connect to a TCP sender.
  *
  * StreamDecoder (decoder.cpp) receives and decodes the stream with FFmpeg on a
  * background thread. This file is the display side: an SDL2 window that shows
@@ -14,7 +17,8 @@
  * Only the video stream is played (a webcam stream has no audio).
  *
  * Usage: ./player [--noise[=STRENGTH]] [--overlay[=LIST] | --no-overlay] [url]
- *   url                 default: tcp://192.168.92.110:5000
+ *   url                 default: udp://0.0.0.0:5000 (UDP port 5000, any
+ *                       network interface)
  *   --noise[=STRENGTH]  add random noise to the video; STRENGTH is the largest
  *                       brightness change, 0 to 255 (default 20)
  *   --overlay[=LIST]    show an overlay. LIST is a comma-separated list of
@@ -45,7 +49,7 @@ extern "C" {
 #include "noise.hpp"
 #include "overlay.hpp"
 
-constexpr const char *kDefaultUrl = "tcp://192.168.92.110:5000";
+constexpr const char *kDefaultUrl = "udp://0.0.0.0:5000";
 constexpr int kDefaultNoiseStrength = 20;
 constexpr int kNoiseStrengthStep = 5; /* change per Up / Down key press */
 
@@ -139,8 +143,15 @@ int main(int argc, char *argv[])
     }
     const std::string &url = opts.url;
 
+    /* sender.cpp sends raw H.264 over UDP. A UDP receiver usually joins in the
+     * middle of the stream, where the format cannot be detected reliably, so
+     * it is given (ffplay's -f h264). Other URLs are detected as before. */
+    const bool udp = url.rfind("udp://", 0) == 0;
+    if (udp)
+        std::fprintf(stderr, "Listening for the stream on %s ...\n", url.c_str());
+
     StreamDecoder decoder;
-    if (!decoder.open(url))
+    if (!decoder.open(url, udp ? "h264" : ""))
         return 1;
 
     /* ---- Video output ---- */

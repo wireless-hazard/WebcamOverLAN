@@ -3,20 +3,24 @@
  *
  * C++ equivalent of:
  *   rpicam-vid -t 0 --nopreview --width 640 --height 480 --framerate 30 \
- *              --codec h264 --inline --flush --listen -o tcp://0.0.0.0:5000
+ *              --codec h264 --inline --flush -o udp://<receiver-ip>:5000
  *
  * It works the same way rpicam-vid does internally:
  *   camera (libcamera) --dmabuf--> hardware H.264 encoder (V4L2, /dev/video11)
- *          --> raw H.264 over TCP to one client.
+ *          --> raw H.264 over UDP to the receiver.
  * Camera frames are handed to the encoder by file descriptor, so the CPU never
  * copies image data, which matters on a Pi Zero 2 W.
  *
- * Differences from the rpicam-vid command:
- *   - A keyframe is sent every 30 frames (1 s), so players start quickly.
- *   - When the client disconnects, the program keeps running and waits for
- *     the next client (rpicam-vid exits). A new client gets a keyframe at once.
+ * UDP has no connection: the stream is sent to the receiver's address from
+ * the start, whether or not a player is running there. Each encoded frame is
+ * split into datagrams of at most 1400 bytes, so they fit in one network
+ * packet. A lost datagram damages the picture until the next keyframe.
  *
- * Usage: ./sender            (stop with Ctrl+C)
+ * Difference from the rpicam-vid command:
+ *   - A keyframe is sent every 30 frames (1 s), so players start quickly and
+ *     recover quickly from lost datagrams.
+ *
+ * Usage: ./sender <receiver-ip> [port]    (default port 5000; stop with Ctrl+C)
  */
 
 #include <libcamera/libcamera.h>
@@ -24,8 +28,8 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <linux/videodev2.h>
+#include <netdb.h>
 #include <netinet/in.h>
-#include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/eventfd.h>
@@ -38,10 +42,12 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <vector>
 
 using namespace libcamera;
@@ -50,7 +56,7 @@ using namespace libcamera;
 constexpr unsigned kWidth = 640;       /* --width 640  */
 constexpr unsigned kHeight = 480;      /* --height 480 */
 constexpr unsigned kFramerate = 30;    /* --framerate 30 */
-constexpr uint16_t kPort = 5000;       /* --listen -o tcp://0.0.0.0:5000 */
+constexpr uint16_t kDefaultPort = 5000; /* -o udp://<receiver-ip>:5000 */
 constexpr int kIntraPeriod = 30;       /* keyframe every N frames */
 constexpr int kBitrate = 0;            /* bits/s; 0 keeps the encoder's default */
 
@@ -58,7 +64,9 @@ constexpr const char *kEncoderDevice = "/dev/video11"; /* Pi hardware H.264 enco
 constexpr unsigned kCameraBuffers = 6;          /* camera frames in flight */
 constexpr unsigned kEncodedBuffers = 12;        /* encoder output buffers */
 constexpr unsigned kEncodedBufferSize = 512 * 1024;
-constexpr int kSendTimeoutSeconds = 5;          /* drop a client that stops reading */
+/* Largest UDP payload sent. 1400 bytes fit in one packet on Ethernet and
+ * Wi-Fi (MTU 1500), so the network never has to split datagrams. */
+constexpr size_t kMaxDatagram = 1400;
 
 static volatile sig_atomic_t g_quit = 0;
 static void on_signal(int) { g_quit = 1; }
@@ -303,9 +311,6 @@ public:
         return true;
     }
 
-    /* Makes the next encoded frame a keyframe (used when a client connects). */
-    void force_keyframe() { set_control(V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, 1, "keyframe"); }
-
 private:
     void set_control(uint32_t id, int32_t value, const char *name)
     {
@@ -328,43 +333,74 @@ private:
     std::vector<std::pair<void *, size_t>> maps_;
 };
 
-static int open_listen_socket(uint16_t port)
+/* Resolves the receiver (an IP address or a host name) to an IPv4 address. */
+static bool resolve_receiver(const char *host, uint16_t port, sockaddr_in &dest)
 {
-    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0)
-        return -1;
-    int one = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-
-    sockaddr_in addr = {};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY); /* 0.0.0.0 */
-    addr.sin_port = htons(port);
-    if (bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) < 0 || listen(fd, 1) < 0) {
-        close(fd);
-        return -1;
+    addrinfo hints = {};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    addrinfo *result = nullptr;
+    const std::string port_text = std::to_string(port);
+    int err = getaddrinfo(host, port_text.c_str(), &hints, &result);
+    if (err != 0) {
+        std::fprintf(stderr, "Cannot find receiver '%s': %s\n", host, gai_strerror(err));
+        return false;
     }
-    return fd;
-}
-
-/* Sends the whole buffer; false if the client has gone away. */
-static bool send_all(int fd, const uint8_t *data, size_t size)
-{
-    while (size > 0) {
-        ssize_t n = send(fd, data, size, MSG_NOSIGNAL);
-        if (n < 0) {
-            if (errno == EINTR)
-                continue;
-            return false;
-        }
-        data += n;
-        size -= n;
-    }
+    std::memcpy(&dest, result->ai_addr, sizeof(dest));
+    freeaddrinfo(result);
     return true;
 }
 
-int main()
+/* Sends one encoded frame as datagrams of at most kMaxDatagram bytes.
+ * Returns 0, or the error of the first datagram that could not be sent (that
+ * datagram is lost, which the receiver handles like any lost UDP data). */
+static int send_datagrams(int fd, const sockaddr_in &dest, const uint8_t *data, size_t size)
 {
+    int first_error = 0;
+    while (size > 0) {
+        const size_t chunk = std::min(size, kMaxDatagram);
+        ssize_t n = sendto(fd, data, chunk, 0, reinterpret_cast<const sockaddr *>(&dest),
+                           sizeof(dest));
+        if (n < 0) {
+            if (errno == EINTR)
+                continue; /* retry the same datagram */
+            if (!first_error)
+                first_error = errno;
+        }
+        data += chunk;
+        size -= chunk;
+    }
+    return first_error;
+}
+
+static bool parse_port(const char *text, uint16_t &port)
+{
+    char *end = nullptr;
+    errno = 0;
+    long value = std::strtol(text, &end, 10);
+    if (*text == '\0' || *end != '\0' || errno != 0 || value < 1 || value > 65535)
+        return false;
+    port = (uint16_t)value;
+    return true;
+}
+
+int main(int argc, char *argv[])
+{
+    /* ---- Arguments: where to send the stream ---- */
+    uint16_t port = kDefaultPort;
+    if (argc < 2 || argc > 3 || (argc == 3 && !parse_port(argv[2], port))) {
+        std::fprintf(stderr,
+                     "Usage: %s <receiver-ip> [port]\n"
+                     "  Streams the camera as H.264 over UDP to the receiver (default port %u).\n",
+                     argv[0], kDefaultPort);
+        return 1;
+    }
+    sockaddr_in receiver = {};
+    if (!resolve_receiver(argv[1], port, receiver))
+        return 1;
+    char receiver_ip[INET_ADDRSTRLEN] = "?";
+    inet_ntop(AF_INET, &receiver.sin_addr, receiver_ip, sizeof(receiver_ip));
+
     struct sigaction sa = {};
     sa.sa_handler = on_signal; /* no SA_RESTART: lets poll() return at once */
     sigaction(SIGINT, &sa, nullptr);
@@ -432,12 +468,12 @@ int main()
         return 1;
 
     /* ---- Network ---- */
-    int listen_fd = open_listen_socket(kPort);
-    if (listen_fd < 0) {
-        std::fprintf(stderr, "Cannot listen on port %u: %s\n", kPort, std::strerror(errno));
+    int udp_fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (udp_fd < 0) {
+        std::fprintf(stderr, "Cannot create UDP socket: %s\n", std::strerror(errno));
         return 1;
     }
-    int client_fd = -1;
+    uint64_t send_errors = 0;
 
     /* ---- Start capturing ---- */
     camera->requestCompleted.connect(on_request_completed);
@@ -453,7 +489,7 @@ int main()
     for (auto &request : requests)
         camera->queueRequest(request.get());
 
-    std::fprintf(stderr, "Waiting for a client on tcp://0.0.0.0:%u ...\n", kPort);
+    std::fprintf(stderr, "Streaming to udp://%s:%u ...\n", receiver_ip, port);
 
     auto return_to_camera = [&](Request *request) {
         request->reuse(Request::ReuseBuffers);
@@ -463,12 +499,11 @@ int main()
 
     /* ---- Main loop: camera -> encoder -> network ---- */
     while (!g_quit) {
-        pollfd fds[3] = {
+        pollfd fds[2] = {
             { encoder.fd(), POLLIN | POLLOUT, 0 },
             { g_event_fd, POLLIN, 0 },
-            { listen_fd, POLLIN, 0 },
         };
-        if (poll(fds, 3, 1000) < 0) {
+        if (poll(fds, 2, 1000) < 0) {
             if (errno == EINTR)
                 continue;
             std::perror("poll");
@@ -511,36 +546,16 @@ int main()
             }
         }
 
-        /* 3. Encoded H.264 goes to the client as soon as it is ready (--flush).
-         *    With no client connected, it is discarded. */
+        /* 3. Encoded H.264 goes to the receiver as soon as it is ready (--flush). */
         Encoder::Packet packet;
         while (encoder.dequeue_output(packet)) {
-            if (client_fd >= 0 && !send_all(client_fd, packet.data, packet.size)) {
-                std::fprintf(stderr, "Client disconnected. Waiting for a new one ...\n");
-                close(client_fd);
-                client_fd = -1;
-            }
+            int err = send_datagrams(udp_fd, receiver, packet.data, packet.size);
+            if (err && send_errors++ == 0)
+                std::fprintf(stderr, "Warning: could not send to %s: %s (further errors are "
+                                     "only counted)\n", receiver_ip, std::strerror(err));
             if (!encoder.requeue_output(packet.index)) {
                 g_quit = 1;
                 break;
-            }
-        }
-
-        /* 4. New client: accept it if none is connected (one at a time, like rpicam-vid). */
-        if (fds[2].revents & POLLIN) {
-            sockaddr_in addr = {};
-            socklen_t len = sizeof(addr);
-            int fd = accept4(listen_fd, reinterpret_cast<sockaddr *>(&addr), &len, SOCK_CLOEXEC);
-            if (fd >= 0 && client_fd >= 0) {
-                close(fd); /* already streaming to someone */
-            } else if (fd >= 0) {
-                int one = 1;
-                setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-                timeval timeout = { kSendTimeoutSeconds, 0 };
-                setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-                client_fd = fd;
-                encoder.force_keyframe(); /* so the client can start decoding at once */
-                std::fprintf(stderr, "Client connected: %s\n", inet_ntoa(addr.sin_addr));
             }
         }
     }
@@ -549,9 +564,10 @@ int main()
     std::fprintf(stderr, "Stopping.\n");
     camera->stop();
     camera->requestCompleted.disconnect(on_request_completed);
-    if (client_fd >= 0)
-        close(client_fd);
-    close(listen_fd);
+    if (send_errors)
+        std::fprintf(stderr, "Frames with datagrams that could not be sent: %llu\n",
+                     (unsigned long long)send_errors);
+    close(udp_fd);
     encoder.close(); /* before freeing the camera buffers it reads from */
     requests.clear();
     allocator.free(stream);

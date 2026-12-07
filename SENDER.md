@@ -1,9 +1,9 @@
-# How `sender.cpp` works
+# How the sender works
 
-`sender.cpp` streams the Raspberry Pi camera over the network with very little delay. It does the same job as this command:
+The sender, [`sender/sender.cpp`](sender/sender.cpp), streams the Raspberry Pi camera over the network with very little delay. It does the same job as this command:
 
 ```
-rpicam-vid -t 0 --nopreview --width 640 --height 480 --framerate 30 --codec h264 --inline --flush --listen -o tcp://0.0.0.0:5000
+rpicam-vid -t 0 --nopreview --width 640 --height 480 --framerate 30 --codec h264 --inline --flush -o udp://<receiver-ip>:5000
 ```
 
 It is written for a **Raspberry Pi Zero 2 W** running Raspberry Pi OS Bookworm with a Pi camera such as the OV5647. On the other end, the [player](PLAYER.md) in `player/` shows the video.
@@ -14,9 +14,9 @@ It uses three pieces of the Pi's software and hardware:
 |---|---|
 | **libcamera** | Controlling the camera and receiving its frames (the same library `rpicam-vid` uses) |
 | **Hardware H.264 encoder** (`/dev/video11`) | Compressing frames to H.264 on the Pi's GPU instead of the CPU, through the Linux V4L2 API |
-| **TCP sockets** | Sending the compressed video to the player |
+| **A UDP socket** | Sending the compressed video to the player |
 
-Build and run instructions are in the [README](README.md#raspberry-pi-camera-sender).
+It is a single source file. [`sender/Makefile`](sender/Makefile) builds it into the `sender` binary with `make`, on the Raspberry Pi. Build and run instructions are in the [README](README.md#raspberry-pi-camera-sender).
 
 ## The big picture
 
@@ -25,22 +25,23 @@ flowchart LR
     subgraph Pi["Raspberry Pi Zero 2 W: sender.cpp"]
         direction LR
         CAM["Camera<br/>(libcamera)"] -- "raw YUV frames<br/>(shared memory, no copy)" --> ENC["Hardware H.264<br/>encoder<br/>/dev/video11"]
-        ENC -- "H.264 packets" --> NET["TCP server<br/>port 5000"]
+        ENC -- "H.264 packets" --> NET["UDP socket:<br/>split into<br/>1400-byte datagrams"]
     end
 
     subgraph PC["Receiving computer"]
-        PLAYER["player/<br/>or ffplay"]
+        PLAYER["player/ or ffplay<br/>listening on<br/>UDP port 5000"]
     end
 
-    NET -- "raw H.264 over TCP" --> PLAYER
-    PLAYER -. "connects to" .-> NET
+    NET -- "raw H.264 over UDP<br/>to receiver-ip:5000" --> PLAYER
 ```
+
+The sender is started with the receiving computer's address, for example `./sender 192.168.92.50`. UDP has no connection: the sender sends to that address from the start, whether or not a player is listening, and never waits for one.
 
 The stream is a **raw H.264 byte stream**: just the encoded video, with no container format around it and no audio. `rpicam-vid` sends the same format, so anything that played the `rpicam-vid` stream plays this one too.
 
 ## How the command-line options map to the code
 
-`rpicam-vid` takes its settings from the command line. `sender.cpp` has them as constants at the top of the file:
+`rpicam-vid` takes its settings from the command line. `sender.cpp` takes the destination from its command line (`./sender <receiver-ip> [port]`) and has the other settings as constants at the top of the file:
 
 | `rpicam-vid` option | In `sender.cpp` | What it does |
 |---|---|---|
@@ -48,8 +49,8 @@ The stream is a **raw H.264 byte stream**: just the encoded video, with no conta
 | `--framerate 30` | `kFramerate` | Sets the camera's frame duration to 1/30 s, and tells the encoder the frame rate |
 | `--codec h264` | The `Encoder` class | Uses the Pi's hardware H.264 encoder |
 | `--inline` | `V4L2_CID_MPEG_VIDEO_REPEAT_SEQ_HEADER` | Repeats the stream headers (SPS/PPS) with every keyframe, so a player can start decoding from any keyframe |
-| `--flush` | `send_all()` right after each packet | Each encoded frame is sent as soon as it is ready, without collecting several first |
-| `--listen -o tcp://0.0.0.0:5000` | `kPort`, `open_listen_socket()` | Waits for a client on port 5000, on all network interfaces |
+| `--flush` | `send_datagrams()` right after each packet | Each encoded frame is sent as soon as it is ready, without collecting several first |
+| `-o udp://<receiver-ip>:5000` | Command-line arguments, `resolve_receiver()`, `kDefaultPort` | Sends to the receiver's IP address (or host name) and port, 5000 by default |
 | `-t 0` | The main loop runs until `Ctrl+C` | No time limit |
 | `--nopreview` | (nothing) | No preview window is ever created |
 
@@ -57,34 +58,37 @@ Two settings have no matching option in the command:
 
 | Setting | Value | Why |
 |---|---|---|
-| `kIntraPeriod` | 30 | A keyframe every 30 frames (1 second). The player can only start showing video at a keyframe, so this keeps the wait after connecting short. |
-| `kBitrate` | 0 | 0 leaves the encoder's default bitrate. Set it, for example to `2000000` for 2 Mbit/s, to limit bandwidth on a weak Wi-Fi link. |
+| `kIntraPeriod` | 30 | A keyframe every 30 frames (1 second). The player can only start showing video at a keyframe, and a lost datagram damages the picture until the next one, so this keeps both waits short. |
+| `kBitrate` | 0 | 0 leaves the encoder's default bitrate. Set it, for example to `2000000` for 2 Mbit/s, to limit bandwidth on a weak Wi-Fi link. Less data also means fewer datagrams to lose. |
+| `kMaxDatagram` | 1400 | The largest datagram sent, in bytes ([below](#the-network-side)) |
 
 ## Startup
 
 ```mermaid
 flowchart TD
+    P["Read the receiver address and port,<br/>look up the address"] --> A
     A["Install Ctrl+C / SIGTERM handler,<br/>create the wake-up eventfd"] --> B["Start the libcamera CameraManager"]
     B --> C["Take the first camera<br/>and acquire it"]
     C --> D["Configure: 640x480, YUV 4:2:0,<br/>6 buffers, SMPTE 170M colours"]
     D --> E["Allocate 6 frame buffers,<br/>one capture request per buffer"]
     E --> F["Open and set up the encoder<br/>/dev/video11"]
-    F --> G["Listen on TCP port 5000"]
+    F --> G["Create the UDP socket"]
     G --> H["Start the camera at 30 fps,<br/>queue all 6 requests"]
     H --> I["Enter the main loop"]
 
-    B -. "fails" .-> X[Print error and exit]
+    P -. "missing / bad address or port" .-> X[Print error and exit]
+    B -. "fails" .-> X
     C -. "no camera / camera busy" .-> X
     D -. "format rejected" .-> X
     F -. "cannot open encoder" .-> X
-    G -. "port in use" .-> X
+    G -. "fails" .-> X
 ```
 
 A few details:
 
 - **Colour space.** The camera is set to SMPTE 170M, the standard for standard-definition video. `rpicam-vid` uses it for sizes below 1280x720. The encoder is told the same, so colours are tagged correctly in the stream.
 - **Stride.** The camera may pad each image row to a multiple of some size. The real row length (`cfg.stride`) is passed to the encoder so it reads the frames correctly.
-- **The camera starts right away**, before any client connects. Frames encoded with no client connected are discarded.
+- **Streaming starts right away.** As soon as the camera runs, every encoded frame is sent to the receiver, whether or not a player is listening. If nothing is listening, the datagrams are simply dropped by the receiving computer.
 
 ## Who does what: two threads
 
@@ -115,15 +119,14 @@ The callback runs on libcamera's thread, so it does as little as possible: it pu
 
 ## The main loop
 
-The main loop sleeps in `poll()` until something happens. It watches three things:
+The main loop sleeps in `poll()` until something happens. It watches two things:
 
 | Watched file descriptor | Wakes the loop when |
 |---|---|
 | The encoder (`/dev/video11`) | The encoder has finished reading a frame, or has an encoded packet ready |
 | The `eventfd` | The camera has finished a frame |
-| The listening socket | A client is connecting |
 
-It also wakes once a second to check whether `Ctrl+C` was pressed. Each time it wakes, it runs four steps:
+The UDP socket is not watched: the sender never receives anything. The loop also wakes once a second to check whether `Ctrl+C` was pressed. Each time it wakes, it runs three steps:
 
 ```mermaid
 flowchart TD
@@ -136,12 +139,10 @@ flowchart TD
 
     S2["2 - Encoder back to camera<br/>Frames the encoder has finished<br/>reading go back to the camera<br/>to be filled again"] --> S3
 
-    S3["3 - Encoder to network<br/>Send each H.264 packet to the client<br/>(or discard it if none is connected),<br/>then give the buffer back to the encoder"]
-    S3 -- "send fails" --> DISC["Close the client,<br/>wait for a new one"]
-    S3 --> S4
-    DISC --> S4
-
-    S4["4 - New client?<br/>Accept it if nobody is connected,<br/>and ask the encoder for a keyframe"] --> POLL
+    S3["3 - Encoder to network<br/>Send each H.264 packet to the receiver<br/>as 1400-byte datagrams,<br/>then give the buffer back to the encoder"]
+    S3 -- "a datagram fails" --> COUNT["Count the error<br/>(the first one is printed)"]
+    S3 --> POLL
+    COUNT --> POLL
 ```
 
 ## The life of a camera buffer
@@ -176,7 +177,7 @@ flowchart LR
 
     CAMBUF["Camera buffers<br/>(dmabuf fds)"] -- "VIDIOC_QBUF" --> OUT
     OUT -- "VIDIOC_DQBUF:<br/>frame read, buffer free" --> CAMBUF
-    CAP -- "VIDIOC_DQBUF:<br/>packet ready" --> SEND["send to client"]
+    CAP -- "VIDIOC_DQBUF:<br/>packet ready" --> SEND["send to receiver"]
     SEND -- "VIDIOC_QBUF:<br/>buffer free again" --> CAP
 ```
 
@@ -189,45 +190,47 @@ V4L2 names the queues from the application's point of view. The **OUTPUT** queue
 
 ## The network side
 
-The sender is a TCP **server** with **one client at a time**, like `rpicam-vid --listen`.
+The sender sends **UDP datagrams** to one address: the receiver given on the command line.
 
 ```mermaid
 sequenceDiagram
-    participant P as Player
-    participant S as sender.cpp
     participant E as Encoder
+    participant S as sender.cpp
+    participant N as Network (Wi-Fi)
+    participant P as Player (receiver:5000)
 
-    Note over S: Camera and encoder running,<br/>packets discarded (no client)
-    P->>S: TCP connect to port 5000
-    S->>S: accept, set TCP_NODELAY and a 5 s send timeout
-    S->>E: force keyframe
-    E-->>S: keyframe (with SPS/PPS headers)
-    S->>P: keyframe
+    Note over S,P: No connection: sending starts at once,<br/>even if no player is listening yet
     loop every frame (30 fps)
-        E-->>S: H.264 packet
-        S->>P: send immediately
+        E-->>S: H.264 packet (e.g. 6 KB)
+        S->>N: datagram 1 (1400 bytes)
+        S->>N: datagram 2 (1400 bytes)
+        S->>N: ... last datagram (the rest)
+        N->>P: datagrams (some may be lost)
     end
-    P--xS: player closes / network lost
-    S->>S: send fails, close client
-    Note over S: Back to discarding packets,<br/>waiting for the next client
+    Note over P: Player starts later: it begins<br/>decoding at the next keyframe
 ```
 
-- **`TCP_NODELAY`.** This turns off Nagle's algorithm, which would otherwise hold back small packets to combine them. Each frame leaves the Pi immediately.
-- **Keyframe on connect.** A new client cannot decode anything until it gets a keyframe. Forcing one right after `accept()` lets players such as VLC, or ffplay without `nobuffer`, start straight away. The player in `player/` discards the first packets while it works out the stream format, so it starts at the next regular keyframe, at most 1 second later.
-- **A second client** that connects while one is already streaming is disconnected straight away.
-- **A client that stops reading** is dropped. `send()` gives up after 5 seconds (`kSendTimeoutSeconds`). `MSG_NOSIGNAL` stops a closed connection from killing the program with SIGPIPE.
-- **Unlike `rpicam-vid`**, the sender does not exit when the client disconnects. It waits for the next one.
+- **Datagrams of at most 1400 bytes.** One encoded frame can be from a few hundred bytes to tens of kilobytes, so `send_datagrams()` cuts it into pieces of at most `kMaxDatagram` (1400) bytes. A 1400-byte datagram plus its headers fits in one Ethernet or Wi-Fi packet (MTU 1500), so the network never has to split it. If it did, losing any one piece would lose the whole datagram.
+- **The pieces are not labelled.** The datagrams are just consecutive slices of the raw H.264 byte stream. The player joins them back into one stream and finds the frame boundaries from the start codes in the H.264 data. This is the same format `rpicam-vid -o udp://` sends.
+- **Lost datagrams are not resent.** A lost datagram leaves a hole in a frame. The decoder skips what it cannot decode, and the picture is damaged until the next keyframe, at most 1 second later (`kIntraPeriod`). Unlike TCP, a loss never holds back the frames after it, so the delay stays low.
+- **`--inline` matters even more with UDP.** The player usually starts in the middle of the stream. Because the stream headers (SPS/PPS) are repeated with every keyframe, it can start at any keyframe.
+- **Send errors don't stop the sender.** If a datagram cannot be sent, for example while Wi-Fi is down, the error is counted, and only the first one is printed. The total is printed at exit. Sending continues with the next frame.
+- **`sendto()` without `connect()`.** On a "connected" UDP socket, Linux reports an error on the next send when the receiver's port is closed (no player running). The sender doesn't connect the socket, so a missing player never causes errors.
+- **Receiver address.** `resolve_receiver()` uses `getaddrinfo()`, so the receiver can be an IPv4 address or a host name (for example `mypc.local`).
+
+The sender can be started before or after the player, and either can be restarted while the other keeps running. The player picks the stream up at the next keyframe.
 
 ## When the network is too slow
 
-Wi-Fi on the Pi Zero 2 W can briefly slow down. The sender has no queue that can grow and add delay. Instead:
+Wi-Fi on the Pi Zero 2 W can briefly slow down. The sender keeps no queue of its own that could grow and add delay:
 
 ```mermaid
 flowchart LR
-    A["Wi-Fi slows down"] --> B["send() blocks<br/>until the data fits"]
-    B --> C["Main loop is paused,<br/>so camera buffers<br/>are not returned"]
+    A["Wi-Fi slows down"] --> B["The kernel's socket<br/>send buffer fills up"]
+    B --> C["sendto() waits for space:<br/>the main loop pauses,<br/>camera buffers are not returned"]
     C --> D["Camera runs out of<br/>empty buffers and<br/>skips frames"]
     D --> E["When the network recovers,<br/>the newest frames are sent"]
+    A --> F["Datagrams lost on the air<br/>are gone: the picture is damaged<br/>until the next keyframe"]
 ```
 
 Frames are lost rather than delayed, which suits a live camera. If the encoder's input slots are all busy, a new camera frame is likewise dropped and returned to the camera at once.
@@ -239,7 +242,7 @@ Frames are lost rather than delayed, which suits a live camera. If the encoder's
 ```mermaid
 flowchart TD
     A["camera->stop()<br/>(pending requests are cancelled)"] --> B["Disconnect the completion callback"]
-    B --> C["Close the client and listening sockets"]
+    B --> C["Print the send error count,<br/>close the UDP socket"]
     C --> D["Stop the encoder, unmap its buffers"]
     D --> E["Free the requests and camera buffers"]
     E --> F["Release the camera, stop the CameraManager"]
@@ -249,8 +252,9 @@ The encoder is stopped **before** the camera buffers are freed, because its inpu
 
 ## Limitations
 
-- **Settings are compiled in.** To change the size, frame rate, port or bitrate, edit the constants at the top of `sender.cpp` and rebuild.
-- **One client at a time.**
+- **Settings are compiled in.** To change the size, frame rate or bitrate, edit the constants at the top of `sender.cpp` and rebuild. The receiver and port are given on the command line.
+- **One receiver.** The stream goes to one address. To show it on several computers, run one sender per receiver, or send to a broadcast or multicast address (not tried).
+- **Always sending.** The stream uses network bandwidth even when no player is listening.
 - **Video only**, no audio, like the `rpicam-vid` command.
 - **Uses the first camera** libcamera finds.
 - **Raspberry Pi only.** It needs the Pi's hardware encoder at `/dev/video11`. That covers the Pi Zero 2 W and Pi 1–4. The Pi 5 has no hardware H.264 encoder, so it would not work there.

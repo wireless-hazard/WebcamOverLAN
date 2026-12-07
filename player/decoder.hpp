@@ -3,8 +3,9 @@
  *
  * Opens the stream with the settings of:
  *   ffplay -fflags nobuffer -flags low_delay -framedrop \
- *          -probesize 32 -analyzeduration 0 <url>
- * and decodes its video on a background thread.
+ *          -probesize 32 -analyzeduration 0 [-f FORMAT] <url>
+ * and decodes its video on a background thread. The URL can be any FFmpeg
+ * input, e.g. udp://0.0.0.0:5000 (listen for UDP) or tcp://host:port.
  *
  * Only the newest decoded frame is kept: a frame the display has not taken yet
  * is replaced by the next one instead of queued. This keeps latency low and
@@ -32,9 +33,11 @@ public:
     StreamDecoder(const StreamDecoder &) = delete;
     StreamDecoder &operator=(const StreamDecoder &) = delete;
 
-    /* Connects to the URL, detects the stream and opens the video decoder.
-     * Blocks until done. On failure, prints the reason and returns false. */
-    bool open(const std::string &url);
+    /* Opens the URL, detects the stream and opens the video decoder. Blocks
+     * until the first data has arrived. format forces the input format, like
+     * ffplay's -f (e.g. "h264"); empty means detect it from the data.
+     * On failure, prints the reason and returns false. */
+    bool open(const std::string &url, const std::string &format = "");
 
     /* Starts decoding on a background thread. on_new_frame is called from that
      * thread when a new frame is ready to take; it is not called again until
