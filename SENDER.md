@@ -6,7 +6,7 @@
 rpicam-vid -t 0 --nopreview --width 640 --height 480 --framerate 30 --codec h264 --inline --flush --listen -o tcp://0.0.0.0:5000
 ```
 
-It is written for a **Raspberry Pi Zero 2 W** running Raspberry Pi OS Bookworm with a Pi camera such as the OV5647. On the other end, [`player.cpp`](PLAYER.md) shows the video.
+It is written for a **Raspberry Pi Zero 2 W** running Raspberry Pi OS Bookworm with a Pi camera such as the OV5647. On the other end, the [player](PLAYER.md) in `player/` shows the video.
 
 It uses three pieces of the Pi's software and hardware:
 
@@ -29,7 +29,7 @@ flowchart LR
     end
 
     subgraph PC["Receiving computer"]
-        PLAYER["player.cpp<br/>or ffplay"]
+        PLAYER["player/<br/>or ffplay"]
     end
 
     NET -- "raw H.264 over TCP" --> PLAYER
@@ -213,7 +213,7 @@ sequenceDiagram
 ```
 
 - **`TCP_NODELAY`.** This turns off Nagle's algorithm, which would otherwise hold back small packets to combine them. Each frame leaves the Pi immediately.
-- **Keyframe on connect.** A new client cannot decode anything until it gets a keyframe. Forcing one right after `accept()` lets players such as VLC, or ffplay without `nobuffer`, start straight away. `player.cpp` discards the first packets while it works out the stream format, so it starts at the next regular keyframe, at most 1 second later.
+- **Keyframe on connect.** A new client cannot decode anything until it gets a keyframe. Forcing one right after `accept()` lets players such as VLC, or ffplay without `nobuffer`, start straight away. The player in `player/` discards the first packets while it works out the stream format, so it starts at the next regular keyframe, at most 1 second later.
 - **A second client** that connects while one is already streaming is disconnected straight away.
 - **A client that stops reading** is dropped. `send()` gives up after 5 seconds (`kSendTimeoutSeconds`). `MSG_NOSIGNAL` stops a closed connection from killing the program with SIGPIPE.
 - **Unlike `rpicam-vid`**, the sender does not exit when the client disconnects. It waits for the next one.

@@ -1,0 +1,5 @@
+player
+*.o
+*.d
+test/overlay_test
+test/noise_test

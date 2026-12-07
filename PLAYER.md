@@ -1,6 +1,6 @@
-# How `player.cpp` works
+# How the player works
 
-`player.cpp` is a small, low-latency video player for the webcam stream. It does the same job as this command:
+The player in the [`player/`](player/) folder is a small, low-latency video player for the webcam stream. It does the same job as this command:
 
 ```
 ffplay -fflags nobuffer -flags low_delay -framedrop -probesize 32 -analyzeduration 0 tcp://192.168.92.110:5000
@@ -28,7 +28,7 @@ flowchart LR
         ENC --> LISTEN["TCP server<br/>listening on :5000"]
     end
 
-    subgraph Player["player.cpp"]
+    subgraph Player["player/"]
         direction LR
         DEMUX["libavformat<br/>read packets"] --> DEC["libavcodec<br/>decode"]
         DEC --> MAILBOX[("Latest-frame<br/>mailbox")]
@@ -45,17 +45,74 @@ The program works in three stages:
 2. **Decoding** (decoder thread): read and decode packets as fast as they arrive.
 3. **Display** (main thread): show the newest decoded frame and handle window and keyboard events.
 
+## Code layout
+
+| File | What it contains |
+|---|---|
+| [`player/main.cpp`](player/main.cpp) | The display side: command-line argument, SDL window, display loop, pixel-format conversion, shutdown |
+| [`player/decoder.hpp`](player/decoder.hpp), [`player/decoder.cpp`](player/decoder.cpp) | The `StreamDecoder` class: network connection, stream detection, the decoder thread and the latest-frame mailbox |
+| [`player/overlay.hpp`](player/overlay.hpp), [`player/overlay.cpp`](player/overlay.cpp) | The `Overlay` class: graphics drawn on top of the video ([below](#effects-overlay-and-noise)) |
+| [`player/noise.hpp`](player/noise.hpp), [`player/noise.cpp`](player/noise.cpp) | The `NoiseFilter` class: random noise added to the video frames, off by default ([below](#effects-overlay-and-noise)) |
+| [`player/test/overlay_test.cpp`](player/test/overlay_test.cpp), [`player/test/noise_test.cpp`](player/test/noise_test.cpp) | Programs that show each effect on its own, without a stream ([below](#trying-the-effects-without-a-stream)) |
+| [`player/Makefile`](player/Makefile) | Builds the `player` binary (`make`) and the test programs (`make tests`) |
+
+`main.cpp` uses SDL and libswscale but not the network or decoder APIs. `decoder.cpp` uses libavformat and libavcodec and knows nothing about SDL. They meet through five `StreamDecoder` methods:
+
+```mermaid
+classDiagram
+    class StreamDecoder {
+        +open(url) bool
+        +start(on_new_frame)
+        +stop()
+        +take_latest_frame(dst) bool
+        +dropped_frames() uint64_t
+        -run()
+        -interrupt_cb(opaque)$ int
+    }
+    class main_cpp["main.cpp"] {
+        SDL window and display loop
+    }
+    main_cpp --> StreamDecoder : uses
+    main_cpp --> Overlay : draws
+    main_cpp --> NoiseFilter : applies
+    class Overlay {
+        +add_dot(x, y, radius, color)
+        +clear()
+        +draw(renderer, video_w, video_h)
+    }
+    class NoiseFilter {
+        +set_enabled(enabled)
+        +set_strength(strength)
+        +apply(frame) bool
+    }
+```
+
+| Method | Called from | What it does |
+|---|---|---|
+| `open(url)` | main thread, at startup | Connects and opens the decoder (stage 1). Returns `false`, after printing why, if it fails. |
+| `start(on_new_frame)` | main thread | Starts the decoder thread (stage 2). `on_new_frame` is called *on the decoder thread* when a new frame is ready. `main.cpp` passes a function that pushes an SDL wake-up event. |
+| `take_latest_frame(dst)` | main thread, in the display loop | Moves the newest frame into `dst`, or returns `false` if nothing new has arrived |
+| `stop()` | main thread, at shutdown | Stops the decoder thread, even if it is waiting for network data |
+| `dropped_frames()` | main thread, at exit | How many frames were replaced before the display took them |
+
+The `StreamDecoder` destructor calls `stop()` and frees the FFmpeg resources, so returning early from `main()` cleans up correctly.
+
 ## Stage 1: Startup
+
+`main()` reads the URL, then `StreamDecoder::open()` does the FFmpeg setup. Back in `main()`, the window is created and the decoder thread started:
 
 ```mermaid
 flowchart TD
-    A["Parse URL<br/>(argv[1] or tcp://192.168.92.110:5000)"] --> B["avformat_open_input<br/>fflags=nobuffer, probesize=32, analyzeduration=0"]
-    B --> C["avformat_find_stream_info<br/>detect codec and stream layout"]
-    C --> D["av_find_best_stream<br/>pick the video stream"]
-    D --> E["avcodec_open2<br/>flags=low_delay, threads=auto"]
-    E --> F["Create hidden SDL window"]
-    F --> G["Start decoder thread"]
-    G --> H["Enter display loop"]
+    A["main.cpp: parse URL<br/>(argv[1] or tcp://192.168.92.110:5000)"] --> B
+    subgraph OPEN["StreamDecoder::open() in decoder.cpp"]
+        B["avformat_open_input<br/>fflags=nobuffer, probesize=32, analyzeduration=0"]
+        B --> C["avformat_find_stream_info<br/>detect codec and stream layout"]
+        C --> D["av_find_best_stream<br/>pick the video stream"]
+        D --> E["avcodec_open2<br/>flags=low_delay, threads=auto"]
+    end
+    E --> F["main.cpp: create hidden SDL window"]
+    F --> G["decoder.start(): start decoder thread"]
+    G --> H["main.cpp: enter display loop"]
 
     B -. "connection refused" .-> X[Print error and exit]
     C -. "no stream info" .-> X
@@ -67,14 +124,14 @@ flowchart TD
 
 Each ffplay command-line option becomes an FFmpeg option set in the code:
 
-| ffplay option | Where it goes in `player.cpp` | What it does |
+| ffplay option | Where it goes in the code | What it does |
 |---|---|---|
-| `-fflags nobuffer` | `avformat_open_input` options | Does not keep the packets read while detecting the stream. Starts playback sooner. |
-| `-probesize 32` | `avformat_open_input` options | Reads only 32 bytes to work out the stream format, instead of the default 5 MB |
-| `-analyzeduration 0` | `avformat_open_input` options | Does not spend time analysing the stream before playing it |
-| `-flags low_delay` | `avcodec_open2` options | Tells the decoder to output each frame as soon as possible instead of holding frames back |
+| `-fflags nobuffer` | `avformat_open_input` options in `StreamDecoder::open()` | Does not keep the packets read while detecting the stream. Starts playback sooner. |
+| `-probesize 32` | `avformat_open_input` options in `StreamDecoder::open()` | Reads only 32 bytes to work out the stream format, instead of the default 5 MB |
+| `-analyzeduration 0` | `avformat_open_input` options in `StreamDecoder::open()` | Does not spend time analysing the stream before playing it |
+| `-flags low_delay` | `avcodec_open2` options in `StreamDecoder::open()` | Tells the decoder to output each frame as soon as possible instead of holding frames back |
 | `-framedrop` | The latest-frame mailbox ([below](#the-latest-frame-mailbox-framedrop)) | Skips frames that the screen cannot keep up with, so delay never builds up |
-| `tcp://…:5000` | The first command-line argument | The player connects to this address as a TCP client |
+| `tcp://…:5000` | The first command-line argument, read in `main()` | The player connects to this address as a TCP client |
 
 The decoder also gets `threads=auto`, which is what ffplay uses. Decoders can split work across threads in two ways:
 
@@ -89,7 +146,7 @@ With such a small probe, FFmpeg may not know the video size at startup. So the w
 
 ## Stage 2: The decoder thread
 
-`decode_thread()` runs a simple loop. It reads a packet, sends it to the decoder, and collects any finished frames:
+`StreamDecoder::run()` in `decoder.cpp` runs on the decoder thread. It is a simple loop: it reads a packet, sends it to the decoder, and collects any finished frames.
 
 ```mermaid
 flowchart TD
@@ -102,7 +159,7 @@ flowchart TD
     SEND -- ok --> RECV{"avcodec_receive_frame<br/>frame ready?"}
     RECV -- yes --> PUT["Put the frame in the mailbox<br/>(replacing any unshown frame)"]
     PUT --> WAKE{"Was the mailbox<br/>empty before?"}
-    WAKE -- yes --> PUSH["Push a wake-up event<br/>to the main thread"] --> RECV
+    WAKE -- yes --> PUSH["Call on_new_frame():<br/>main.cpp pushes an SDL<br/>wake-up event"] --> RECV
     WAKE -- no --> RECV
     RECV -- "no, needs more data" --> QUIT{"Quit requested<br/>or stream ended?"}
     QUIT -- no --> READ
@@ -113,10 +170,10 @@ A corrupt packet does not stop the player. This happens, for example, when you c
 
 ## The latest-frame mailbox (`-framedrop`)
 
-The decoder thread and the display share **one slot**: the `LatestFrame` struct, protected by a mutex. There is no queue.
+The decoder thread and the display share **one slot**: the `latest_` frame inside `StreamDecoder`, protected by a mutex. There is no queue.
 
-- The decoder always **overwrites** the slot with its newest frame.
-- The display always **takes** whatever is in the slot.
+- The decoder thread always **overwrites** the slot with its newest frame.
+- The display always **takes** whatever is in the slot, with `take_latest_frame()`.
 
 If the display falls behind (for example, the window is being dragged or the GPU is busy), the frames it missed are simply replaced. They are counted as "dropped" and never shown. So the image on screen is never more than one frame behind the decoder.
 
@@ -143,24 +200,26 @@ A wake-up event is sent only when the slot goes from empty to full. This stops e
 
 A normal player would instead queue frames and show each one at its timestamp. That gives smooth playback but adds delay. This player shows frames as soon as they arrive, which suits a live camera.
 
-## Stage 3: The display loop (main thread)
+## Stage 3: The display loop (main thread, `main.cpp`)
 
-The main thread sleeps in `SDL_WaitEvent`, so it uses no CPU when nothing is happening. It reacts to four kinds of event:
+The main thread sleeps in `SDL_WaitEvent`, so it uses no CPU when nothing is happening. It reacts to five kinds of event:
 
 ```mermaid
 flowchart TD
     WAIT["SDL_WaitEvent<br/>(sleeps until something happens)"] --> TYPE{Event type}
     TYPE -- "window closed,<br/>q or Esc" --> QUIT["Set quit flag"]
-    TYPE -- "window resized<br/>or exposed" --> REDRAW["Redraw the current texture"] --> WAIT
-    TYPE -- "wake-up from decoder" --> TAKE["Take the frame from the mailbox"]
+    TYPE -- "Up / Down key" --> STRENGTH["Change the noise strength,<br/>update the window title"] --> WAIT
+    TYPE -- "window resized<br/>or exposed" --> REDRAW["Redraw the current texture<br/>and the overlay"] --> WAIT
+    TYPE -- "wake-up from decoder" --> TAKE["decoder.take_latest_frame()"]
     TYPE -- other --> WAIT
 
     TAKE --> SIZE{"First frame or<br/>size changed?"}
     SIZE -- yes --> TEX["Create texture of that size,<br/>size and show the window<br/>(first frame only)"] --> FMT
     SIZE -- no --> FMT{"Pixel format<br/>YUV 4:2:0?"}
-    FMT -- yes --> UPLOAD["Upload the planes straight<br/>to the SDL texture"]
-    FMT -- no --> SWS["libswscale converts<br/>to YUV 4:2:0"] --> UPLOAD
-    UPLOAD --> DRAW["Clear, copy texture, present"] --> WAIT
+    FMT -- yes --> NOISE["noise.apply()<br/>(does nothing while disabled)"]
+    FMT -- no --> SWS["libswscale converts<br/>to YUV 4:2:0"] --> NOISE
+    NOISE --> UPLOAD["Upload the planes<br/>to the SDL texture"]
+    UPLOAD --> DRAW["Clear, copy texture,<br/>overlay.draw(), present"] --> WAIT
 ```
 
 A few details:
@@ -169,28 +228,134 @@ A few details:
 - **Aspect ratio.** `SDL_RenderSetLogicalSize` keeps the video's aspect ratio when the window is resized. It adds black bars where needed.
 - **Renderer.** The player asks SDL for a GPU-accelerated renderer. If there isn't one, it falls back to a software renderer.
 
+## Effects: overlay and noise
+
+Two effects can change what you see. They work at different points, so they behave differently:
+
+```mermaid
+flowchart LR
+    FRAME["Decoded frame<br/>(YUV 4:2:0)"] --> NOISE["NoiseFilter<br/>changes the frame's pixels"]
+    NOISE --> TEX["SDL texture"]
+    TEX --> RENDER["Renderer"]
+    OVERLAY["Overlay<br/>drawn on top"] --> RENDER
+    RENDER --> WINDOW["Window"]
+```
+
+| | Overlay (`overlay.cpp`) | Noise (`noise.cpp`) |
+|---|---|---|
+| **What it does** | Draws graphics on top of the video. For now, a red dot in the middle. | Shifts each pixel's brightness by a random amount, like camera grain |
+| **Where it works** | On the SDL renderer, after the video texture is drawn | On the frame's pixel data, before it is uploaded to the texture |
+| **Changes the video pixels?** | No. It is drawn over them. | Yes |
+| **Default** | Off. Turn it on with `--overlay` | Off. Turn it on with `--noise` |
+| **Set up in** | `main.cpp`, "Effects" section (what to draw), command line (`--overlay` / `--no-overlay`) | Command line (`--noise[=STRENGTH]`), and the Up / Down keys while playing |
+
+### Overlay
+
+The overlay is **off** by default. It can be switched on or off from the command line:
+
+```
+./player tcp://192.168.92.110:5000                  # overlay off (default)
+./player --overlay tcp://192.168.92.110:5000        # overlay on
+./player --no-overlay tcp://192.168.92.110:5000     # overlay off, stated explicitly
+```
+
+If both `--overlay` and `--no-overlay` are given, the last one wins.
+
+`main.cpp` sets up the overlay before the display loop:
+
+```cpp
+Overlay overlay;
+overlay.add_dot(0.5f, 0.5f, 6, SDL_Color{ 255, 0, 0, 255 });
+overlay.set_enabled(opts.overlay);
+```
+
+`set_enabled(false)` makes `draw()` return without drawing anything. The dot is kept, so the overlay could be switched back on while playing, for example from a key, without setting it up again.
+
+- **Position** is a fraction of the video size: `(0.5, 0.5)` is the middle, `(0, 0)` the top-left corner. The dot stays in the same place in the picture whatever the video size.
+- **Radius** is in video pixels. The renderer's logical size is the video size, so the dot grows and shrinks with the window, like the video does.
+- **Colour** includes alpha. Overlay elements are drawn with alpha blending, so `a` below 255 gives a see-through dot.
+- The overlay is redrawn every time the window is redrawn: on every new frame, and when the window is resized or uncovered.
+
+SDL2 has no circle primitive, so `fill_circle()` draws a filled circle as one horizontal line per row. `draw()` saves and restores the renderer's draw colour, because `SDL_RenderClear()` uses it to paint the black bars.
+
+New kinds of graphics (lines, rectangles, text) can be added the same way as dots: an `add_...()` method that stores the element, and code in `draw()` that draws it.
+
+### Noise
+
+The noise is **off** unless the player is started with `--noise`:
+
+```
+./player --noise tcp://192.168.92.110:5000       # strength 20 (the default)
+./player --noise=40 tcp://192.168.92.110:5000    # strength 40
+```
+
+The strength is the largest brightness change: each pixel's brightness moves by a random amount from -strength to +strength (on a 0–255 scale). It must be from 0 to 255. Colour (the U and V planes) is not changed.
+
+While the player runs with `--noise`, the user controls the strength:
+
+| Key | Effect |
+|---|---|
+| **Up** | Strength + 5 (up to 255) |
+| **Down** | Strength - 5 (down to 0, which shows the video without noise) |
+
+The new strength is used from the next frame. It is shown in the window title, for example `tcp://192.168.92.110:5000  |  noise 25 (Up/Down to change)`, and printed in the terminal. Without `--noise`, Up and Down only print a reminder to start the player with `--noise`.
+
+In `main.cpp`, `parse_args()` reads the options into an `Options` struct. The "Effects" section then sets up the filter from it:
+
+```cpp
+NoiseFilter noise(opts.noise_strength);
+noise.set_enabled(opts.noise);
+```
+
+A few details:
+
+- **The decoder's frames are never changed.** The H.264 decoder may still use a frame's memory to decode the next frames. If noise were written into that memory, it would spread into later frames. `apply()` calls `av_frame_make_writable()`, which copies the frame first if the decoder still holds it. Frames that went through libswscale are already a private copy, so nothing extra is copied.
+- **Fast random numbers.** At 640x480 and 30 fps, the filter needs about 9 million random numbers per second. It uses xorshift32, a very simple generator that is fast and random enough for visual noise. It is seeded from `std::random_device`, so the pattern differs on every run.
+- **Disabled costs nothing.** While disabled, `apply()` returns at once without touching or copying the frame.
+
+### Trying the effects without a stream
+
+The `test/` folder has one small program per effect. They need no sender, and show the effect at 640x480, the size `sender.cpp` transmits. Build and run them from the `player/` folder:
+
+```
+make tests
+./test/overlay_test
+./test/noise_test
+```
+
+| Program | What it shows |
+|---|---|
+| `test/overlay_test` | The same overlay as `main.cpp` (the red dot), drawn over a grey checkerboard that stands in for the video. Resize the window to see the overlay scale with the picture. |
+| `test/noise_test` | A flat mid-grey picture at 30 fps with `NoiseFilter` applied to every frame, enabled at the player's default strength (20). Its Up / Down keys work the same way as in the player. With nothing else in the picture, you see exactly the noise the player would add. **Up** / **Down** change the strength in steps of 5. The window title shows the current value. |
+
+Both quit with `q` or `Esc`. They use the player's own `Overlay` and `NoiseFilter` classes, so what they show is what the player draws. `noise_test` also goes through the same steps as the player: a YUV 4:2:0 `AVFrame`, then `apply()`, then an SDL YUV texture.
+
+The overlay settings are copied into `overlay_test.cpp`. If you change the overlay in `main.cpp`, change the test too.
+
 ## Shutting down
 
-The tricky part of shutting down is that the decoder thread may be stuck inside `av_read_frame`, waiting for network data that may never come. A shared `g_quit` flag solves this:
+The tricky part of shutting down is that the decoder thread may be stuck inside `av_read_frame`, waiting for network data that may never come. `StreamDecoder::stop()` handles this with its `quit_` flag:
 
 ```mermaid
 sequenceDiagram
     participant U as User
-    participant W as Main thread
-    participant D as Decoder thread
+    participant W as Main thread (main.cpp)
+    participant D as Decoder thread (run)
     participant F as libavformat
 
     U->>W: close window / q / Esc / Ctrl+C
-    W->>W: g_quit = true
-    Note over D,F: Decoder is blocked waiting for data
+    W->>W: leave the display loop
+    W->>D: decoder.stop() sets quit_ = true
+    Note over D,F: Decoder thread is blocked waiting for data
     F->>F: calls interrupt_cb() periodically
     F-->>D: interrupt_cb returns 1, so the read is aborted
-    D->>D: loop sees g_quit, thread exits
-    W->>D: join()
-    W->>W: print frame stats, free FFmpeg and SDL resources
+    D->>D: loop sees quit_, thread exits
+    W->>D: stop() joins the thread
+    W->>W: print frame stats, free SDL resources
+    Note over W: StreamDecoder destructor frees FFmpeg resources
 ```
 
-`interrupt_cb` is registered on the format context. libavformat calls it regularly while it waits on the socket, and the wait is aborted as soon as it returns 1.
+`interrupt_cb` is registered on the format context, with the `StreamDecoder` as its argument. libavformat calls it regularly while it waits on the socket, and the wait is aborted as soon as it returns 1.
 
 SDL turns `Ctrl+C` (SIGINT) and SIGTERM into a quit event, so these also shut the player down cleanly.
 
